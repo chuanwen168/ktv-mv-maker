@@ -1,0 +1,62 @@
+<Window x:Class="KTV_MV_maker.BatchWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="批量合成 MV" Height="640" Width="920"
+    WindowStartupLocation="CenterOwner">
+    <Grid Margin="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 视频目录 -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,6">
+            <Button DockPanel.Dock="Right" Content="浏览…" Width="76" Margin="4,0,0,0" Click="BtnVideoDir_Click"/>
+            <TextBlock DockPanel.Dock="Left" Text="视频文件夹:" Width="88" VerticalAlignment="Center"/>
+            <TextBox x:Name="txtVideoDir" VerticalContentAlignment="Center"/>
+        </DockPanel>
+
+        <!-- 歌词目录 -->
+        <DockPanel Grid.Row="1" Margin="0,0,0,6">
+            <Button DockPanel.Dock="Right" Content="浏览…" Width="76" Margin="4,0,0,0" Click="BtnLyricDir_Click"/>
+            <TextBlock DockPanel.Dock="Left" Text="歌词文件夹:" Width="88" VerticalAlignment="Center"/>
+            <TextBox x:Name="txtLyricDir" VerticalContentAlignment="Center"/>
+        </DockPanel>
+
+        <!-- 输出目录 -->
+        <DockPanel Grid.Row="2" Margin="0,0,0,6">
+            <Button DockPanel.Dock="Right" Content="浏览…" Width="76" Margin="4,0,0,0" Click="BtnOutDir_Click"/>
+            <TextBlock DockPanel.Dock="Left" Text="输出文件夹:" Width="88" VerticalAlignment="Center"/>
+            <TextBox x:Name="txtOutDir" VerticalContentAlignment="Center"/>
+        </DockPanel>
+
+        <!-- 操作 -->
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,2,0,8">
+            <Button x:Name="btnScan" Content="扫描并配对" Width="104" Height="26" Click="BtnScan_Click"/>
+            <Button x:Name="btnStart" Content="开始批量合成" Width="112" Height="26" Margin="8,0,0,0" Click="BtnStart_Click"/>
+            <Button x:Name="btnStop" Content="停止" Width="72" Height="26" Margin="8,0,0,0" Click="BtnStop_Click" IsEnabled="False"
+                    ToolTip="停止=当前这首合成完就不再继续后面的任务"/>
+            <Button x:Name="btnOpen" Content="打开输出文件夹" Width="112" Height="26" Margin="8,0,0,0" Click="BtnOpen_Click"/>
+            <TextBlock x:Name="txtSummary" VerticalAlignment="Center" Margin="12,0,0,0" Foreground="#666"/>
+        </StackPanel>
+
+        <!-- 任务列表 -->
+        <Border Grid.Row="4" BorderBrush="#BBB" BorderThickness="1" Background="#FAFAFC">
+            <ListBox x:Name="lstTasks" BorderThickness="0" Background="#FAFAFC" FontFamily="Consolas" FontSize="12"/>
+        </Border>
+
+        <!-- 进度 -->
+        <Grid Grid.Row="5" Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <ProgressBar Grid.Column="0" x:Name="progress" Height="16" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="1" x:Name="txtState" Text="就绪" Margin="8,0,0,0" VerticalAlignment="Center"/>
+        </Grid>
+    </Grid>
+</Window>

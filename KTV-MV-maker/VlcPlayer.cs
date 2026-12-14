@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace KTV_MV_maker
 {
@@ -25,6 +28,8 @@ namespace KTV_MV_maker
         public static extern int libvlc_media_player_play(IntPtr p_mi);
         [DllImport("libvlc", CallingConvention = CallingConvention.Cdecl)]
         public static extern void libvlc_media_player_pause(IntPtr p_mi);
+        [DllImport("libvlc", CallingConvention = CallingConvention.Cdecl)]
+        public static extern void libvlc_media_player_set_pause(IntPtr p_mi, int do_pause);
         [DllImport("libvlc", CallingConvention = CallingConvention.Cdecl)]
         public static extern void libvlc_media_player_stop(IntPtr p_mi);
         [DllImport("libvlc", CallingConvention = CallingConvention.Cdecl)]
@@ -120,40 +125,163 @@ namespace KTV_MV_maker
 
         /// <summary>
         /// 播放视频（全格式）。assPath 非空时加载 ASS 卡拉OK字幕。
-        /// key 为字幕内容的标识：同一个视频 + 同一份字幕时只从头重播，
-        /// 不再反复 stop/新建播放器（libvlc 的同步 stop 会阻塞 UI，连续点击容易卡死）。
+        /// key 为字幕内容的标识：同一个视频 + 同一份字幕时只从头重播，不再重建播放器。
+        ///
+        /// 需要重建播放器时，全部排进同一条后台串行队列：旧播放器 stop/release 彻底完成后才建新的。
+        /// 两个播放器同时存在时，新 vout 抢不到宿主窗口，会自己弹成独立窗口（画面离开预览框），
+        /// 所以"先彻底关掉旧的，再开新的"必须严格串行；串行在后台线程做，UI 不卡。
         /// </summary>
         public void Play(string videoPath, string assPath, string key)
         {
             key = key ?? "";
-            if (_mp != IntPtr.Zero && _videoPath == videoPath && _playKey == key)
+            bool replay;
+            IntPtr mp;
+            lock (_sync)
             {
-                VlcNative.libvlc_media_player_set_time(_mp, 0);
-                VlcNative.libvlc_media_player_play(_mp);
+                mp = _mp;
+                replay = mp != IntPtr.Zero && _videoPath == videoPath && _playKey == key;
+            }
+            if (replay)
+            {
+                VlcNative.libvlc_media_player_set_time(mp, 0);
+                VlcNative.libvlc_media_player_play(mp);
+                return;
+            }
+            int gen;
+            lock (_sync) gen = ++_gen;
+            Post(delegate { ReloadCore(videoPath, assPath, key, gen); });
+        }
+
+        /// <summary>新播放器真正开始播放后触发（UI 用来刷新状态文字）</summary>
+        public event Action Started;
+
+        private readonly object _sync = new object();
+        private readonly Queue<Action> _tasks = new Queue<Action>();
+        private Thread _worker;
+        private bool _workerStarted;
+        private int _gen;                       // 请求代号：新请求/停止会让旧请求作废
+
+        /// <summary>把任务放进唯一的串行后台队列（同一时刻只有一个播放器在生命周期里）</summary>
+        private void Post(Action task)
+        {
+            lock (_sync)
+            {
+                _tasks.Enqueue(task);
+                if (!_workerStarted)
+                {
+                    _workerStarted = true;
+                    _worker = new Thread(WorkerLoop);
+                    _worker.IsBackground = true;
+                    _worker.Name = "VlcPlayerWorker";
+                    _worker.Start();
+                }
+                Monitor.Pulse(_sync);
+            }
+        }
+
+        private void WorkerLoop()
+        {
+            while (true)
+            {
+                Action task;
+                lock (_sync)
+                {
+                    while (_tasks.Count == 0) Monitor.Wait(_sync);
+                    task = _tasks.Dequeue();
+                }
+                try { task(); }
+                catch { }
+            }
+        }
+
+        private static void RunOnUi(Action action)
+        {
+            Dispatcher d = Application.Current == null ? null : Application.Current.Dispatcher;
+            if (d == null || d.CheckAccess()) action();
+            else d.BeginInvoke(action);
+        }
+
+        /// <summary>在后台队列里重建播放器：先释放旧的（等它完全退出），再建新的并开播</summary>
+        private void ReloadCore(string videoPath, string assPath, string key, int gen)
+        {
+            IntPtr oldMp, oldMedia;
+            lock (_sync)
+            {
+                if (gen != _gen) return;       // 排到之前又点了别的/被停止，这次作废
+                oldMp = _mp;
+                oldMedia = _media;
+                _mp = IntPtr.Zero;
+                _media = IntPtr.Zero;
+                _videoPath = videoPath;
+                _playKey = key;
+            }
+            ReleasePlayer(oldMp, oldMedia);     // 阻塞等旧 vout 退出（在后台线程，界面不卡）
+
+            IntPtr mp, media;
+            if (!CreatePlayer(videoPath, assPath, out mp, out media))
+            {
+                RunOnUi(delegate { if (Started != null) Started(); });   // 让 UI 别一直显示"正在加载"
                 return;
             }
 
-            Stop();
-            _videoPath = videoPath;
-            _playKey = key;
+            bool keep;
+            lock (_sync)
+            {
+                keep = gen == _gen;
+                if (keep) { _mp = mp; _media = media; }
+            }
+            if (!keep)                          // 已被更新的请求取代，丢掉刚建好的
+            {
+                ReleasePlayer(mp, media);
+                return;
+            }
+
+            VlcNative.libvlc_media_player_play(mp);
+            RunOnUi(delegate { if (Started != null) Started(); });
+        }
+
+        private static void ReleasePlayer(IntPtr mp, IntPtr media)
+        {
+            if (mp != IntPtr.Zero)
+            {
+                try { VlcNative.libvlc_media_player_stop(mp); } catch { }
+                try { VlcNative.libvlc_media_player_release(mp); } catch { }
+            }
+            if (media != IntPtr.Zero)
+            {
+                try { VlcNative.libvlc_media_release(media); } catch { }
+            }
+        }
+
+        private bool CreatePlayer(string videoPath, string assPath, out IntPtr mpOut, out IntPtr mediaOut)
+        {
+            mpOut = IntPtr.Zero;
+            mediaOut = IntPtr.Zero;
             if (_inst == IntPtr.Zero) Initialize();
-            if (_inst == IntPtr.Zero) return;
+            if (_inst == IntPtr.Zero) return false;
 
             IntPtr pPath = VlcNative.Utf8(videoPath);
+            IntPtr media;
             try
             {
-                _media = VlcNative.libvlc_media_new_path(_inst, pPath);
+                media = VlcNative.libvlc_media_new_path(_inst, pPath);
             }
             finally
             {
                 Marshal.FreeHGlobal(pPath);   // libvlc 已复制路径，托管侧必须释放
             }
-            if (_media == IntPtr.Zero) return;
-            _mp = VlcNative.libvlc_media_player_new_from_media(_media);
-            if (_mp == IntPtr.Zero) return;
+            if (media == IntPtr.Zero) return false;
 
-            if (HostHandle != IntPtr.Zero)
-                VlcNative.libvlc_media_player_set_hwnd(_mp, HostHandle);
+            IntPtr mp = VlcNative.libvlc_media_player_new_from_media(media);
+            if (mp == IntPtr.Zero)
+            {
+                VlcNative.libvlc_media_release(media);
+                return false;
+            }
+
+            IntPtr host = HostHandle;      // 宿主句柄先取出来，避免用到一半被换掉
+            if (host != IntPtr.Zero)
+                VlcNative.libvlc_media_player_set_hwnd(mp, host);
 
             if (!string.IsNullOrEmpty(assPath) && File.Exists(assPath))
             {
@@ -161,7 +289,7 @@ namespace KTV_MV_maker
                 IntPtr pUri = VlcNative.Utf8(uri);
                 try
                 {
-                    VlcNative.libvlc_media_player_add_slave(_mp, 0 /*subtitle*/, pUri, 1);
+                    VlcNative.libvlc_media_player_add_slave(mp, 0 /*subtitle*/, pUri, 1);
                 }
                 finally
                 {
@@ -169,47 +297,87 @@ namespace KTV_MV_maker
                 }
             }
 
-            VlcNative.libvlc_media_player_play(_mp);
+            mediaOut = media;
+            mpOut = mp;
+            return true;
         }
 
         public void Pause()
         {
-            if (_mp != IntPtr.Zero) VlcNative.libvlc_media_player_pause(_mp);
+            IntPtr mp = _mp;
+            if (mp != IntPtr.Zero) VlcNative.libvlc_media_player_pause(mp);
         }
 
+        /// <summary>
+        /// 显式设置暂停状态（true=暂停、false=继续播放）。
+        /// Pause() 是"切换"语义（已暂停时再调反而会继续播），需要确定停住时用这个。
+        /// </summary>
+        public void SetPaused(bool paused)
+        {
+            IntPtr mp = _mp;
+            if (mp != IntPtr.Zero) VlcNative.libvlc_media_player_set_pause(mp, paused ? 1 : 0);
+        }
+
+        /// <summary>同步停止（用户点「停止」；会等解码线程退出，播放中调用有极短卡顿）</summary>
         public void Stop()
         {
-            if (_mp != IntPtr.Zero)
+            IntPtr mp, media;
+            lock (_sync)
             {
-                VlcNative.libvlc_media_player_stop(_mp);
-                VlcNative.libvlc_media_player_release(_mp);
+                _gen++;
+                mp = _mp;
+                media = _media;
                 _mp = IntPtr.Zero;
-            }
-            if (_media != IntPtr.Zero)
-            {
-                VlcNative.libvlc_media_release(_media);
                 _media = IntPtr.Zero;
+                _videoPath = null;
+                _playKey = null;
             }
+            ReleasePlayer(mp, media);
+        }
+
+        /// <summary>
+        /// 非阻塞停止：把旧播放器丢给串行队列去 stop/release，UI 线程立刻返回，
+        /// 并且保证后续的「加载/重载」一定排在这次释放之后，不会两个播放器打架。
+        /// </summary>
+        public void StopNonBlocking()
+        {
+            IntPtr mp, media;
+            lock (_sync)
+            {
+                _gen++;
+                mp = _mp;
+                media = _media;
+                _mp = IntPtr.Zero;
+                _media = IntPtr.Zero;
+                _videoPath = null;
+                _playKey = null;
+            }
+            if (mp == IntPtr.Zero && media == IntPtr.Zero) return;
+            Post(delegate { ReleasePlayer(mp, media); });
         }
 
         public long GetTime()
         {
-            return _mp == IntPtr.Zero ? 0 : VlcNative.libvlc_media_player_get_time(_mp);
+            IntPtr mp = _mp;
+            return mp == IntPtr.Zero ? 0 : VlcNative.libvlc_media_player_get_time(mp);
         }
 
         public long GetLength()
         {
-            return _mp == IntPtr.Zero ? 0 : VlcNative.libvlc_media_player_get_length(_mp);
+            IntPtr mp = _mp;
+            return mp == IntPtr.Zero ? 0 : VlcNative.libvlc_media_player_get_length(mp);
         }
 
         public void Seek(long ms)
         {
-            if (_mp != IntPtr.Zero) VlcNative.libvlc_media_player_set_time(_mp, ms);
+            IntPtr mp = _mp;
+            if (mp != IntPtr.Zero) VlcNative.libvlc_media_player_set_time(mp, ms);
         }
 
         public bool IsPlaying()
         {
-            return _mp != IntPtr.Zero && VlcNative.libvlc_media_player_is_playing(_mp) == 1;
+            IntPtr mp = _mp;
+            return mp != IntPtr.Zero && VlcNative.libvlc_media_player_is_playing(mp) == 1;
         }
 
         public void Dispose()

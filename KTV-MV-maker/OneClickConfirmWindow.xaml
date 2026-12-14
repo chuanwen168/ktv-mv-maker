@@ -1,0 +1,253 @@
+<Window x:Class="KTV_MV_maker.OneClickConfirmWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="加入一键制作队列" Height="486" Width="600"
+    WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+    Background="{DynamicResource Bg}" Foreground="{DynamicResource Text}"
+    FontFamily="Microsoft YaHei UI,Microsoft YaHei,Segoe UI">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="Bg" Color="#0F1114"/>
+        <SolidColorBrush x:Key="Panel" Color="#171A1F"/>
+        <SolidColorBrush x:Key="Field" Color="#12151A"/>
+        <SolidColorBrush x:Key="Border" Color="#242930"/>
+        <SolidColorBrush x:Key="FieldBorder" Color="#2E343C"/>
+        <SolidColorBrush x:Key="Chip" Color="#22262D"/>
+        <SolidColorBrush x:Key="ChipSel" Color="#33393F"/>
+        <SolidColorBrush x:Key="Text" Color="#E6E9ED"/>
+        <SolidColorBrush x:Key="TextDim" Color="#98A2AE"/>
+        <SolidColorBrush x:Key="TextMuted" Color="#8B96A5"/>
+        <SolidColorBrush x:Key="ListText" Color="#CBD2D9"/>
+        <SolidColorBrush x:Key="Accent" Color="#F2B53C"/>
+        <SolidColorBrush x:Key="AccentText" Color="#171A1F"/>
+        <SolidColorBrush x:Key="BtnBg" Color="#22262D"/>
+        <SolidColorBrush x:Key="BtnBorder" Color="#333A42"/>
+
+        <Style x:Key="Btn" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource BtnBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BtnBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource Btn}">
+            <Setter Property="Background" Value="{DynamicResource Accent}"/>
+            <Setter Property="Foreground" Value="{DynamicResource AccentText}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource Accent}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+        </Style>
+
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextDim}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="Cmb" TargetType="ComboBox">
+            <Setter Property="Background" Value="{DynamicResource Field}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource FieldBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Padding" Value="8,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="Toggle" Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="{DynamicResource Field}" BorderBrush="{DynamicResource FieldBorder}"
+                                                BorderThickness="1" CornerRadius="4">
+                                            <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                                                  Data="M0,0 L8,0 L4,5 Z" Fill="{DynamicResource TextDim}"/>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Margin="8,0,26,0"
+                                              VerticalAlignment="Center" HorizontalAlignment="Left"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}">
+                                <ContentPresenter.Resources>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                                        <Setter Property="TextWrapping" Value="NoWrap"/>
+                                    </Style>
+                                </ContentPresenter.Resources>
+                            </ContentPresenter>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+                                <Border Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Border}"
+                                        BorderThickness="1" CornerRadius="4"
+                                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
+                                        MaxHeight="300">
+                                    <ScrollViewer>
+                                        <ItemsPresenter/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Padding" Value="10,6"/>
+                        <Setter Property="Foreground" Value="{DynamicResource ListText}"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="bd" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="3">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource Chip}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ChipSel}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Chk" TargetType="CheckBox">
+            <Setter Property="Foreground" Value="{DynamicResource TextDim}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="20,16,20,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0">
+            <TextBlock Text="加入一键制作队列" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Text}"/>
+            <TextBlock Text="参数已在编辑面板调好，这里只选分离模型、伴奏码率和是否去噪。确认后进队列，后台串行执行。"
+                       FontSize="12" Foreground="{DynamicResource TextMuted}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
+
+        <!-- 任务摘要 -->
+        <Border Grid.Row="1" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Border}"
+                BorderThickness="1" CornerRadius="6" Padding="12,10" Margin="0,12,0,0">
+            <StackPanel>
+                <TextBlock x:Name="txtVideo" Style="{StaticResource Label}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="txtLyric" Style="{StaticResource Label}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="txtOut" Style="{StaticResource Label}" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="txtSubParams" Style="{StaticResource Label}" Foreground="{DynamicResource TextMuted}"
+                           Margin="0,8,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
+        <!-- 分离模型 / 伴奏码率 / 去噪 -->
+        <Grid Grid.Row="2" Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="分离模型" Style="{StaticResource Label}" Margin="0,0,10,0"/>
+            <ComboBox Grid.Row="0" Grid.Column="1" x:Name="cmbModel" Style="{StaticResource Cmb}"
+                      MinWidth="300" HorizontalAlignment="Stretch"
+                      ToolTip="本地离线模型：KARA 系列去人声最干净，Inst HQ 系列伴奏细节更好"/>
+            <TextBlock Grid.Row="0" Grid.Column="2" x:Name="txtModelHint" Style="{StaticResource Label}"
+                       FontSize="12" Foreground="{DynamicResource TextMuted}"
+                       Margin="10,0,0,0" VerticalAlignment="Center"/>
+
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="伴奏码率" Style="{StaticResource Label}" Margin="0,12,10,0"/>
+            <ComboBox Grid.Row="1" Grid.Column="1" x:Name="cmbBitrate" Style="{StaticResource Cmb}" Width="140"
+                      HorizontalAlignment="Left" Margin="0,12,0,0" SelectedIndex="2"
+                      ToolTip="音轨2（伴奏）的 AAC 比特率；128 kbps 是默认值，192 以上基本听不出差别，320 接近无损">
+                <ComboBoxItem Content="64 kbps" Tag="64"/>
+                <ComboBoxItem Content="96 kbps" Tag="96"/>
+                <ComboBoxItem Content="128 kbps（推荐）" Tag="128"/>
+                <ComboBoxItem Content="160 kbps" Tag="160"/>
+                <ComboBoxItem Content="192 kbps" Tag="192"/>
+                <ComboBoxItem Content="256 kbps" Tag="256"/>
+                <ComboBoxItem Content="320 kbps" Tag="320"/>
+            </ComboBox>
+
+            <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" x:Name="txtBitrateHint"
+                       Text="音轨1 原唱（直接沿用源音轨）/ 音轨2 伴奏（按此码率转 AAC）"
+                       FontSize="12" Foreground="{DynamicResource TextMuted}"
+                       TextWrapping="Wrap" Margin="0,6,0,0"/>
+
+            <CheckBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" x:Name="chkDenoise"
+                      Content="去噪（分离前降噪，底噪重的伴奏更干净，速度略慢）"
+                      Style="{StaticResource Chk}" Margin="0,14,0,0"
+                      ToolTip="只在本次一键制作任务里生效：分离伴奏前先做一次降噪"/>
+
+            <TextBlock Grid.Row="4" Grid.Column="0" Text="伴奏来源" Style="{StaticResource Label}" Margin="0,12,10,0"
+                       ToolTip="分离引擎会输出两个文件：xxx_Instrumental.wav（伴奏）和 xxx_Vocals.wav（人声）。默认用伴奏那个；万一某个模型输出反了，选第二项"/>
+            <ComboBox Grid.Row="4" Grid.Column="1" x:Name="cmbStem" Style="{StaticResource Cmb}" MinWidth="300"
+                      HorizontalAlignment="Left" Margin="0,12,0,0" SelectedIndex="0"
+                      ToolTip="音轨2 到底用哪个文件当伴奏；默认第一个">
+                <ComboBoxItem Content="伴奏文件（默认）" Tag="inst"/>
+                <ComboBoxItem Content="人声文件（伴奏/人声反了时选这个）" Tag="vocals"/>
+            </ComboBox>
+            <TextBlock Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" x:Name="txtStemHint"
+                       Text="音轨2 用模型输出的伴奏文件；某些模型会把两轨写反，听出来不对就换成“人声文件”"
+                       FontSize="12" Foreground="{DynamicResource TextMuted}"
+                       TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </Grid>
+
+        <!-- 按钮 -->
+        <Border Grid.Row="4" BorderBrush="{DynamicResource Border}" BorderThickness="0,1,0,0" Padding="0,14,0,0" Margin="0,10,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="取消" Style="{StaticResource Btn}" Width="86" Click="BtnCancel_Click"/>
+                <Button Content="确认加入" Style="{StaticResource BtnPrimary}" Width="120" Margin="10,0,0,0" Click="BtnOk_Click"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

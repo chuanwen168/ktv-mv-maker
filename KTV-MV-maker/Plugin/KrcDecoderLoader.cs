@@ -64,7 +64,8 @@ namespace KTV_MV_maker
 
             throw new InvalidOperationException(
                 "需要插件支持，作者默认不提供解码插件。\n" +
-                "（把 KugouDecoder.dll 放到程序目录 plugins\\ 下即可解码；或改用未加密的明文歌词文件）" +
+                "（把 KugouDecoder.dll 放到程序目录 plugins\\ 下即可解码；或改用未加密的明文歌词文件）\n" +
+                "明文可用：KRC XML、KSC/LYC 逐字文本、普通 LRC 文本（[mm:ss.xx] 时间标签）" +
                 (pluginError == null ? "" : "\n插件解密失败：" + pluginError.Message));
         }
 
@@ -79,9 +80,10 @@ namespace KTV_MV_maker
             if (t.StartsWith("<krc", StringComparison.OrdinalIgnoreCase)) return true;
             if (t.IndexOf('[') < 0 || t.IndexOf(']') < 0) return false;
             string head = t.Length > 2000 ? t.Substring(0, 2000) : t;
-            // 头部标签（[ti:...]）或逐字行（[0,1000]<...>）
+            // 头部标签（[ti:...]）、逐字行（[0,1000]<...>）或纯 LRC 时间行（[mm:ss.xx]）
             return Regex.IsMatch(head, @"\[\s*(ti|ar|al|by|offset)\s*:", RegexOptions.IgnoreCase)
-                || Regex.IsMatch(head, @"\[\s*\d+\s*,\s*\d+\s*\]");
+                || Regex.IsMatch(head, @"\[\s*\d+\s*,\s*\d+\s*\]")
+                || Regex.IsMatch(head, @"\[\s*\d{1,2}\s*:\s*\d{2}");
         }
 
         /// <summary>读取文本文件：优先严格 UTF-8，回退 GB18030（国内歌词常见），再回退默认编码</summary>

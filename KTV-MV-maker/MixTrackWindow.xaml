@@ -1,0 +1,235 @@
+<Window x:Class="KTV_MV_maker.MixTrackWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="视频混音轨 - 视频 + 音频合成双音轨" Height="386" Width="640"
+    WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+    Background="{DynamicResource Bg}" Foreground="{DynamicResource Text}"
+    FontFamily="Microsoft YaHei UI,Microsoft YaHei,Segoe UI">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="Bg" Color="#0F1114"/>
+        <SolidColorBrush x:Key="Panel" Color="#171A1F"/>
+        <SolidColorBrush x:Key="Field" Color="#12151A"/>
+        <SolidColorBrush x:Key="Border" Color="#242930"/>
+        <SolidColorBrush x:Key="FieldBorder" Color="#2E343C"/>
+        <SolidColorBrush x:Key="Text" Color="#E6E9ED"/>
+        <SolidColorBrush x:Key="TextDim" Color="#98A2AE"/>
+        <SolidColorBrush x:Key="TextMuted" Color="#8B96A5"/>
+        <SolidColorBrush x:Key="Accent" Color="#F2B53C"/>
+        <SolidColorBrush x:Key="AccentText" Color="#171A1F"/>
+        <SolidColorBrush x:Key="BtnBg" Color="#22262D"/>
+        <SolidColorBrush x:Key="BtnBorder" Color="#333A42"/>
+
+        <Style x:Key="Btn" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource BtnBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BtnBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource Btn}">
+            <Setter Property="Background" Value="{DynamicResource Accent}"/>
+            <Setter Property="Foreground" Value="{DynamicResource AccentText}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource Accent}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+        </Style>
+
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextDim}"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="Txt" TargetType="TextBox">
+            <Setter Property="Background" Value="{DynamicResource Field}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource FieldBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="8,0"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource Accent}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="Cmb" TargetType="ComboBox">
+            <Setter Property="Background" Value="{DynamicResource Field}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource FieldBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Padding" Value="8,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="{DynamicResource Field}" BorderBrush="{DynamicResource FieldBorder}"
+                                                BorderThickness="1" CornerRadius="4">
+                                            <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                                                  Data="M0,0 L8,0 L4,5 Z" Fill="{DynamicResource TextDim}"/>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Margin="8,0,26,0"
+                                              VerticalAlignment="Center" HorizontalAlignment="Left"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True" Focusable="False">
+                                <Border Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Border}"
+                                        BorderThickness="1" CornerRadius="4" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
+                                    <ItemsPresenter/>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Padding" Value="10,6"/>
+                        <Setter Property="Foreground" Value="{DynamicResource TextDim}"/>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="18,16,18,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <StackPanel Grid.Row="0" Grid.ColumnSpan="4">
+            <TextBlock Text="视频混音轨" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource Text}"/>
+            <TextBlock Text="选一个视频 + 一个音频，视频画面原样不动，音频按下面选的顺序加成 音轨1 / 音轨2，输出 mp4。"
+                       FontSize="12" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+
+        <!-- 视频 -->
+        <TextBlock Grid.Row="1" Grid.Column="0" Text="视频" Style="{StaticResource Label}" Margin="0,14,10,0" Width="42"/>
+        <TextBox Grid.Row="1" Grid.Column="1" x:Name="txtVideo" Style="{StaticResource Txt}" Margin="0,14,0,0"
+                 ToolTip="要保留画面的视频文件（画面直接复制，不重新编码）"/>
+        <Button Grid.Row="1" Grid.Column="2" Content="选择…" Style="{StaticResource Btn}" Width="76" Margin="8,14,0,0"
+                Click="BtnPickVideo_Click"/>
+        <Button Grid.Row="1" Grid.Column="3" Content="清空" Style="{StaticResource Btn}" Width="60" Margin="6,14,0,0"
+                Click="BtnClearVideo_Click"/>
+
+        <!-- 音频 -->
+        <TextBlock Grid.Row="2" Grid.Column="0" Text="音频" Style="{StaticResource Label}" Margin="0,8,10,0"/>
+        <TextBox Grid.Row="2" Grid.Column="1" x:Name="txtAudio" Style="{StaticResource Txt}" Margin="0,8,0,0"
+                 ToolTip="要加进去的音频（mp3 / wav / m4a / flac…）；不是 AAC 会自动转成 AAC 192k"/>
+        <Button Grid.Row="2" Grid.Column="2" Content="选择…" Style="{StaticResource Btn}" Width="76" Margin="8,8,0,0"
+                Click="BtnPickAudio_Click"/>
+        <Button Grid.Row="2" Grid.Column="3" Content="清空" Style="{StaticResource Btn}" Width="60" Margin="6,8,0,0"
+                Click="BtnClearAudio_Click"/>
+
+        <!-- 音轨顺序 -->
+        <TextBlock Grid.Row="3" Grid.Column="0" Text="顺序" Style="{StaticResource Label}" Margin="0,10,10,0"/>
+        <ComboBox Grid.Row="3" Grid.Column="1" x:Name="cmbOrder" Style="{StaticResource Cmb}" Margin="0,10,0,0"
+                  SelectedIndex="0"
+                  ToolTip="先选哪个就先排哪条：默认视频原声是音轨1，所选音频是音轨2">
+            <ComboBoxItem Content="音轨1 = 视频原声，音轨2 = 所选音频"/>
+            <ComboBoxItem Content="音轨1 = 所选音频，音轨2 = 视频原声"/>
+        </ComboBox>
+        <TextBlock Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="2" x:Name="txtOrderHint"
+                   Text="播放器默认播音轨1" FontSize="12"
+                   Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="10,10,0,0"/>
+
+        <!-- 输出 -->
+        <TextBlock Grid.Row="4" Grid.Column="0" Text="输出" Style="{StaticResource Label}" Margin="0,8,10,0"/>
+        <TextBox Grid.Row="4" Grid.Column="1" x:Name="txtOut" Style="{StaticResource Txt}" Margin="0,8,0,0"/>
+        <Button Grid.Row="4" Grid.Column="2" Grid.ColumnSpan="2" Content="另存为…" Style="{StaticResource Btn}" Width="142" Margin="8,8,0,0"
+                Click="BtnPickOut_Click"/>
+
+        <!-- 日志 -->
+        <Border Grid.Row="6" Grid.ColumnSpan="4" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Border}"
+                BorderThickness="1" CornerRadius="6" Margin="0,12,0,0" Padding="10,8">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <TextBlock x:Name="txtLog" Text="选好视频和音频后点「开始合成」。" FontSize="12"
+                           Foreground="{DynamicResource TextDim}" TextWrapping="Wrap"/>
+            </ScrollViewer>
+        </Border>
+
+        <ProgressBar Grid.Row="5" Grid.ColumnSpan="4" Height="4" Margin="0,12,0,0"
+                     Background="{DynamicResource Field}" Foreground="{DynamicResource Accent}"
+                     BorderThickness="0" IsIndeterminate="False" x:Name="bar"/>
+
+        <!-- 按钮 -->
+        <Border Grid.Row="7" Grid.ColumnSpan="4" BorderBrush="{DynamicResource Border}" BorderThickness="0,1,0,0"
+                Padding="0,12,0,0" Margin="0,10,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="btnOpenDir" Content="打开目录" Style="{StaticResource Btn}" Width="88" Margin="0,0,10,0"
+                        Click="BtnOpenDir_Click" IsEnabled="False"/>
+                <Button x:Name="btnStart" Content="开始合成" Style="{StaticResource BtnPrimary}" Width="112"
+                        Click="BtnStart_Click"/>
+                <Button x:Name="btnClose" Content="关闭" Style="{StaticResource Btn}" Width="80" Margin="10,0,0,0"
+                        Click="BtnClose_Click"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

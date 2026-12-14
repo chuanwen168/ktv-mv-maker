@@ -46,6 +46,11 @@ namespace KTV_MV_maker
         public const int CountdownMaxDots = 5;
         /// <summary>第一句开唱前至少有这么多秒才显示倒计时（不足即不做）</summary>
         public const int CountdownMinLeadMs = 3000;
+        /// <summary>
+        /// 相邻两句之间的空白达到该时长才视为"间奏"（唱完一段停很久再唱第二段，一般 15~30 秒），
+        /// 此时第二段开唱前也打倒计时；普通换句的呼吸停顿不做。
+        /// </summary>
+        public const int CountdownGapMs = 15000;
         /// <summary>作词/作曲行字号相对标题的比例</summary>
         public const double CreditFontRatio = 0.875;
         /// <summary>Fade 渐变：每个字每步的时间（毫秒），越小越平滑</summary>
@@ -74,18 +79,23 @@ namespace KTV_MV_maker
 
         /// <summary>生成 ASS 字幕文本。</summary>
         public static string Build(KrcLyrics lyrics, int width, int height, bool showNextLine,
-            int baseFontSize = 80, string textColor = "&H00FFFFFF", string karaokeColor = "&H0000B8FF",
+            int baseFontSize = 90, string textColor = "&H00FFFFFF", string karaokeColor = "&H0000B8FF",
             int timeOffsetMs = 0, string fontName = DefaultFontName, KaraokeEffect effect = KaraokeEffect.Sweep,
             bool countdown = false, string countdownChar = "★", string countdownColor = "&H00FFA800",
-            string titleColor = "&H00FFFFFF")
+            string titleColor = "&H00FFFFFF", bool showInfo = true, string titleFontName = "",
+            int titleFontSize = 0, string authorText = "", double introBottomRatio = 0.88)
         {
             StringBuilder sb = new StringBuilder();
             if (string.IsNullOrEmpty(fontName)) fontName = DefaultFontName;
+            // 片头歌名可以单独用一套字体；留空=跟随正文字体
+            if (string.IsNullOrEmpty(titleFontName)) titleFontName = fontName;
 
             // 时间轴偏移：负=歌词提前、正=歌词延后（结果不小于 0）；标题/词曲信息行不参与
             Func<int, int> S = delegate(int t) { int v = t + timeOffsetMs; return v < 0 ? 0 : v; };
 
-            int font = Math.Max(16, baseFontSize * height / 720);   // 上下两排等大，且永不缩小
+            // 字号换算：只做横屏，按画面高度对 720p 等比缩放（1920×1080 → 1.5 倍）
+            double scale = height / 720.0;
+            int font = Math.Max(16, (int)(baseFontSize * scale));   // 上下两排等大，且永不缩小
             int lineH = (int)(font * 1.35);
             // 歌词左右内边距：约 2 个字宽（短句不会贴死在左右边缘）
             int padX = Math.Max(20, font * 2);
@@ -126,63 +136,174 @@ namespace KTV_MV_maker
             }
             if (real.Count == 0) { real = metas; metas = new List<LyricLine>(); }
 
-            // 倒计时星号与第一排左缘对齐
-            int firstIndentPx = 0;
-            if (real.Count > 0)
-                firstIndentPx = IndentCharsForText(real[0].FullText, width, font) * (int)(font * CharWidthRatio);
+            // ---- 分段：长间奏（≥15 秒）把整首切成几段，每段都重新从"上排（左）"开始交替 ----
+            // 段首那一句：上排、左对齐；段内第二句：下排；第三句又回上排……段与段之间不共用排位。
+            int[] segLocal = new int[real.Count];
+            bool[] segStart = new bool[real.Count];
+            for (int k = 0; k < real.Count; k++)
+            {
+                if (k == 0)
+                {
+                    segStart[0] = true;
+                    segLocal[0] = 0;
+                    continue;
+                }
+                int prevEndK = SungEndMs(real[k - 1]) + timeOffsetMs;
+                if (prevEndK < 0) prevEndK = 0;
+                int gapK = S(real[k].Start) - prevEndK;
+                if (gapK >= CountdownGapMs)
+                {
+                    segStart[k] = true;
+                    segLocal[k] = 0;
+                }
+                else
+                {
+                    segLocal[k] = segLocal[k - 1] + 1;
+                }
+            }
 
-            // ---- 歌曲信息行（标题"歌名-作者"+作词作曲，静态，不卡拉OK）----
+            // ---- 歌曲信息行：第1行歌名、第2行作词、第3行作曲、第4行演唱（静态，不卡拉OK）----
             int metaEnd = 0;
-            if (metas.Count > 0 && real.Count > 0 && S(real[0].Start) > 0)
+            string infoTitle = (lyrics.InfoTitle ?? "").Trim();
+            string lyricist, composer, singer;
+            CollectCredits(metas, (lyrics.Artist ?? "").Trim(), out lyricist, out composer, out singer);
+            List<string> creditLines = new List<string>();
+            if (!string.IsNullOrEmpty(lyricist)) creditLines.Add("作词：" + lyricist);
+            if (!string.IsNullOrEmpty(composer)) creditLines.Add("作曲：" + composer);
+            if (!string.IsNullOrEmpty(singer)) creditLines.Add("演唱：" + singer);
+            // 作者行：用户手填才算，和词曲行同字体同色、同起同落
+            string author = (authorText ?? "").Trim();
+            if (author.Length > 0) creditLines.Add("作者：" + author);
+
+            if (showInfo && real.Count > 0 && S(real[0].Start) > 0 && (infoTitle.Length > 0 || creditLines.Count > 0))
             {
                 int realStart = S(real[0].Start);
                 metaEnd = realStart >= MetaMaxMs ? MetaMaxMs : Math.Min(realStart, MetaShortMs);
                 int centerX = width / 2;
-                int centerY = height / 2;
-                string title = lyrics.EffectiveTitle;
-                List<string> credits = new List<string>();
-                foreach (LyricLine m in metas)
+                int rows = (infoTitle.Length > 0 ? 1 : 0) + creditLines.Count;
+
+                // 信息块整块贴着歌词区上沿往上排（整块底边就是歌词上方的留空处），
+                // 不再在空白区里居中，观感更靠下、更贴近歌词；
+                // 行数多时按可用高度等比缩小，避免压到歌词。
+                // 片头信息块只和第一句开唱前的那段画面共存（第一句一开口就整块消失），
+                // 所以整块可以按用户设的比例直接压到画面偏下的位置（introBottomRatio=块底边在画面高度上的比例）。
+                int infoTop = (int)(height * 0.06);
+                if (introBottomRatio < 0.2 || introBottomRatio > 0.96) introBottomRatio = 0.88;
+                int infoBottom = (int)(height * introBottomRatio);
+                if (infoBottom - infoTop < font) infoBottom = infoTop + font;
+                int availH = infoBottom - infoTop;
+                int infoFont = font;
+                int infoLineH = (int)(infoFont * 1.02);        // 词曲/作者行行距：贴得很紧（约 1 个字高一行）
+                // 歌名字号永远单独设置（0=老数据兜底，用正文字号）
+                int titleFontpx = titleFontSize > 0 ? Math.Max(12, (int)(titleFontSize * scale)) : infoFont;
+                int titleRowH = infoTitle.Length > 0 ? Math.Max(infoFont, titleFontpx) : 0;
+                int blockH = titleRowH + creditLines.Count * infoLineH;
+                if (rows > 1 && blockH > availH)
                 {
-                    string t = m.FullText.Trim();
-                    if (t.StartsWith("词：") || t.StartsWith("曲：") ||
-                        t.StartsWith("作词：") || t.StartsWith("作曲：")) credits.Add(t);
+                    double k = (double)availH / blockH;
+                    infoFont = Math.Max(12, (int)(font * k));
+                    infoLineH = Math.Max(1, (int)(infoFont * 1.02));
+                    titleFontpx = titleFontSize > 0
+                        ? Math.Max(12, (int)(titleFontSize * scale * k))
+                        : infoFont;
+                    titleRowH = infoTitle.Length > 0 ? Math.Max(infoFont, titleFontpx) : 0;
+                    blockH = titleRowH + creditLines.Count * infoLineH;
                 }
-                int creditFont = Math.Max(10, (int)(font * CreditFontRatio));
-                int rows = (title.Length > 0 ? 1 : 0) + credits.Count;
-                int firstY = centerY - (rows - 1) * lineH / 2;
-                int row = 0;
-                if (title.Length > 0)
+                int blockTop = infoBottom - blockH;
+                if (blockTop < infoTop) blockTop = infoTop;
+                int creditFont = Math.Max(10, (int)(infoFont * CreditFontRatio));
+
+                // 逐行往下排：歌名一行（按歌名自己的字号占高），词曲/作者行接着排
+                int cursorY = blockTop;
+                if (infoTitle.Length > 0)
                 {
-                    int tf = FitFont(title, font, width, padX);
-                    int y = firstY + row * lineH;
-                    string tag = "{\\an5\\pos(" + centerX + "," + y + ")}";
+                    int tf = FitFont(infoTitle, titleFontpx, width, padX);
+                    string tag = "{\\an5\\pos(" + centerX + "," + (cursorY + titleRowH / 2) + ")}";
                     sb.AppendLine("Dialogue: 0," + AssTime(0) + "," + AssTime(metaEnd) +
-                        ",LyricTop,,0,0,0,," + "{\\c" + titleColor + "}" + "{\\fs" + tf + "}" + tag + EscapeAss(title));
-                    row++;
+                        ",LyricTop,,0,0,0,," + "{\\fn" + titleFontName + "\\c" + titleColor + "\\fs" + tf + "}" + tag + EscapeAss(infoTitle));
+                    cursorY += titleRowH;
                 }
-                foreach (string cr in credits)
+                foreach (string cr in creditLines)
                 {
                     int cf = FitFont(cr, creditFont, width, padX);
-                    int y = firstY + row * lineH;
-                    string tag = "{\\an5\\pos(" + centerX + "," + y + ")}";
+                    string tag = "{\\an5\\pos(" + centerX + "," + (cursorY + infoLineH / 2) + ")}";
+                    // 作词/作曲/演唱/作者：字体和颜色都跟随正文歌词（LyricBottom 样式字体 + 未唱色）
                     sb.AppendLine("Dialogue: 0," + AssTime(0) + "," + AssTime(metaEnd) +
-                        ",LyricBottom,,0,0,0,," + "{\\c" + titleColor + "}" + "{\\fs" + cf + "}" + tag + EscapeAss(cr));
-                    row++;
+                        ",LyricBottom,,0,0,0,," + "{\\c" + textColor + "\\fs" + cf + "}" + tag + EscapeAss(cr));
+                    cursorY += infoLineH;
                 }
             }
 
-            // ---- 开唱倒计时（仅正文第一句；可用时间 ≥3 秒才做，最多 5 颗）----
-            // 位置：第一排歌词正上方、与第一排右缘对齐
+            // ---- 开唱倒计时（片头第一句前，以及"唱完一段后长间奏再唱"的第二段/后面各段前）----
+            // 位置：浮在歌词区上方，横向固定在"歌曲第一句"所在的那一侧（片头也用它），整首不左右换边
             if (countdown && real.Count > 0 && !string.IsNullOrEmpty(countdownChar))
             {
-                int startAbs = S(real[0].Start);
-                int dots = Math.Min(CountdownMaxDots, startAbs / 1000);
-                if (dots * 1000 >= CountdownMinLeadMs)
+                // 倒计时图案字号：歌词字号的 0.6 倍（随"字号"整体缩放），另外按可用宽度限一次
+                int cdFont = Math.Max(10, (int)(font * 0.6));
+                int availW = width - padX * 2;
+
+                // 方向跟随"这一段的第一个字"落在哪一排（片头就是歌曲第一句，后面每段按该段首句），
+                // 不再一句左一句右乱跳
+
+                // 先挑出"该倒计时"的位置：片头第一句前 + 若干长间奏（间奏 ≥15 秒）。
+                // 一首歌正常只有片头 + 一段间奏（共 2 个），最多 3 个，所以间奏只保留最长的两处，
+                // 避免把换句之间的小停顿误当成"第二段"。
+                List<int> cdK = new List<int>();
+                List<int> cdLead = new List<int>();
+
+                int introLead = S(real[0].Start);
+                if (introLead >= CountdownMinLeadMs)
                 {
-                    int cdFont = Math.Max(10, (int)(font * 0.6));
+                    cdK.Add(0);
+                    cdLead.Add(introLead);
+                }
+
+                List<int> gapK = new List<int>();
+                List<int> gapLead = new List<int>();
+                for (int k = 1; k < real.Count; k++)
+                {
+                    int startAbs = S(real[k].Start);
+                    // 上一句唱完的时刻也要跟着"提前/延后"一起挪，否则挪了偏移会把间奏算大
+                    int prevEnd = SungEndMs(real[k - 1]) + timeOffsetMs;
+                    if (prevEnd < 0) prevEnd = 0;
+                    int lead = startAbs - prevEnd;
+                    if (lead < CountdownGapMs) continue;
+                    gapK.Add(k);
+                    gapLead.Add(lead);
+                }
+                const int MaxInterludeCountdowns = 2;
+                while (gapK.Count > MaxInterludeCountdowns)
+                {
+                    int minIdx = 0;
+                    for (int i = 1; i < gapLead.Count; i++)
+                    {
+                        if (gapLead[i] < gapLead[minIdx]) minIdx = i;
+                    }
+                    gapK.RemoveAt(minIdx);
+                    gapLead.RemoveAt(minIdx);
+                }
+                for (int i = 0; i < gapK.Count; i++)
+                {
+                    cdK.Add(gapK[i]);
+                    cdLead.Add(gapLead[i]);
+                }
+
+                for (int idx = 0; idx < cdK.Count; idx++)
+                {
+                    int k = cdK[idx];
+                    int startAbs = S(real[k].Start);
+                    int lead = cdLead[idx];
+
+                    int dots = Math.Min(CountdownMaxDots, lead / 1000);
+                    if (dots * 1000 < CountdownMinLeadMs) continue;
+
+                    // 位置与老版一致：浮在歌词区上方，贴左边、缩进跟这一段首句一致
+                    // （每段都从"上排（左）"重新开始，所以倒计时始终在左边）
+                    int indentPx = IndentCharsForText(real[k].FullText, width, font) * (int)(font * CharWidthRatio);
                     int cdY = yTop - (int)(font * 0.62);
                     if (cdY < cdFont) cdY = cdFont;
-                    string cdTag = "{\\an4\\pos(" + firstIndentPx + "," + cdY + ")}";
+                    string cdTag = "{\\an4\\pos(" + indentPx + "," + cdY + ")}";
+
                     for (int j = dots; j >= 1; j--)
                     {
                         int from = startAbs - j * 1000;
@@ -195,8 +316,12 @@ namespace KTV_MV_maker
                             if (c > 0) dotText.Append(" ");
                             dotText.Append(countdownChar);
                         }
+                        // 一排放不下时按可用宽度等比例缩一点，绝不超出左右安全边
+                        int cf = cdFont;
+                        double estW = j * (double)cf + (j - 1) * cf * 0.4;
+                        if (estW > availW) cf = Math.Max(10, (int)(cf * availW / estW));
                         sb.AppendLine("Dialogue: 0," + AssTime(from) + "," + AssTime(to) +
-                            ",LyricTop,,0,0,0,," + "{\\c" + countdownColor + "\\fs" + cdFont + "}" + cdTag +
+                            ",LyricTop,,0,0,0,," + "{\\c" + countdownColor + "\\fs" + cf + "}" + cdTag +
                             EscapeAss(dotText.ToString()));
                     }
                 }
@@ -221,25 +346,49 @@ namespace KTV_MV_maker
                     nextTopTag = "{" + TopAlignTag(next.FullText, width, font, yTop) + "}";
                     nextBottomTag = "{" + BottomAlignTag(next.FullText, width, font, yBottom) + "}";
                 }
+                bool curLeft = (segLocal[k] % 2) == 0;          // 段内序号偶数=上排（左）
+                bool nextSegStart = (next != null) && segStart[k + 1];   // 下一句是另一段的开头
 
-                if (k % 2 == 0)
+                // ---- 段首句：只有勾选了"开唱倒计时"才提前用底色（白）摆出来；不勾选就照原进度直接刷金色 ----
+                int preShowStart = S(cur.Start);
+                if (countdown && segStart[k])
+                {
+                    int leadMs;
+                    if (k == 0)
+                    {
+                        leadMs = S(real[0].Start);
+                    }
+                    else
+                    {
+                        int prevEndMs = SungEndMs(real[k - 1]) + timeOffsetMs;
+                        if (prevEndMs < 0) prevEndMs = 0;
+                        leadMs = S(cur.Start) - prevEndMs;
+                    }
+                    if (leadMs < 0) leadMs = 0;
+                    int dotsMs = Math.Min(CountdownMaxDots * 1000, leadMs / 1000 * 1000);
+                    preShowStart = S(cur.Start) - dotsMs;
+                    if (k == 0 && preShowStart < metaEnd) preShowStart = metaEnd;   // 片头不让它压到信息块
+                    if (preShowStart < 0) preShowStart = 0;
+                    if (preShowStart > S(cur.Start)) preShowStart = S(cur.Start);
+                }
+                if (curLeft)
                 {
                     // ---- 偶数句：上排卡拉OK ----
                     int displayStart = S(cur.Start);
-                    if (k == 0)
+                    if (countdown && segStart[k])
                     {
-                        int firstPre = S(cur.Start) - PreShowMs;
-                        if (firstPre < metaEnd) firstPre = metaEnd;
-                        if (firstPre < displayStart) displayStart = firstPre;
-                        if (effect != KaraokeEffect.Fade && firstPre < S(cur.Start))
+                        if (preShowStart < displayStart) displayStart = preShowStart;
+                        if (preShowStart < S(cur.Start))
                         {
-                            sb.AppendLine("Dialogue: 0," + AssTime(firstPre) + "," + AssTime(S(cur.Start)) +
+                            sb.AppendLine("Dialogue: 0," + AssTime(preShowStart) + "," + AssTime(S(cur.Start)) +
                                 ",LyricTop,,0,0,0,," + "{\\c" + textColor + "}" + "{\\fs" + effFont + "}" + curTopTag + EscapeAss(cur.FullText));
                         }
                     }
                     // 卡拉OK行结束时间延长到"下排唱过一部分后上排切换下一句"的时刻
                     int karaEnd = S(cur.End);
-                    if (showNextLine && next != null)
+                    if (nextSegStart) karaEnd = S(SungEndMs(cur));    // 这段最后一句：唱完就收，间奏期间不挂字
+                    if (karaEnd <= S(cur.Start)) karaEnd = S(cur.Start) + 300;
+                    if (showNextLine && next != null && !nextSegStart)
                     {
                         int nextDelay = Math.Max(MinDelayMs, (int)(next.Duration * NextDelayRatio));
                         int previewStart = S(next.Start + nextDelay);
@@ -256,8 +405,8 @@ namespace KTV_MV_maker
                         sb.AppendLine("Dialogue: 0," + AssTime(S(cur.Start)) + "," + AssTime(karaEnd) +
                             ",LyricTop,,0,0,0,," + curTopTag + karaokeText);
                     }
-                    // ---- 下排预告：直到下一句卡拉OK开始（无缝衔接）----
-                    if (showNextLine && next != null)
+                    // ---- 下排预告：直到下一句卡拉OK开始（无缝衔接）；换段时不预告，间奏留空 ----
+                    if (showNextLine && next != null && !nextSegStart)
                     {
                         int bottomEnd = S(next.Start);
                         if (bottomEnd < S(cur.Start)) bottomEnd = S(cur.End);
@@ -268,19 +417,22 @@ namespace KTV_MV_maker
                 else
                 {
                     // ---- 奇数句：下排卡拉OK ----
+                    int oddEnd = S(cur.End);
+                    if (nextSegStart) oddEnd = S(SungEndMs(cur));     // 这段最后一句：唱完就收
+                    if (oddEnd <= S(cur.Start)) oddEnd = S(cur.Start) + 300;
                     if (effect == KaraokeEffect.Fade)
                     {
-                        AppendFadeLine(sb, cur, S(cur.Start), S(cur.End), "LyricBottom", effFont, curBottomAlign,
+                        AppendFadeLine(sb, cur, S(cur.Start), oddEnd, "LyricBottom", effFont, curBottomAlign,
                             textColor, karaokeColor);
                     }
                     else
                     {
                         string karaokeText2 = "{\\fs" + effFont + "}" + BuildKaraokeText(cur, effect, textColor, karaokeColor);
-                        sb.AppendLine("Dialogue: 0," + AssTime(S(cur.Start)) + "," + AssTime(S(cur.End)) +
+                        sb.AppendLine("Dialogue: 0," + AssTime(S(cur.Start)) + "," + AssTime(oddEnd) +
                             ",LyricBottom,,0,0,0,," + curBottomTag + karaokeText2);
                     }
-                    // ---- 上排预告：下排唱了一部分后切换显示下一句 ----
-                    if (showNextLine && next != null)
+                    // ---- 上排预告：下排唱了一部分后切换显示下一句；换段时不预告 ----
+                    if (showNextLine && next != null && !nextSegStart)
                     {
                         int delay = Math.Max(MinDelayMs, (int)(cur.Duration * NextDelayRatio));
                         int start = S(cur.Start + delay);
@@ -328,7 +480,9 @@ namespace KTV_MV_maker
             return 2;
         }
 
-        /// <summary>粗略估计整句渲染宽度（CJK/全角 1em，ASCII 约 0.6em，空格约 0.3em）</summary>
+        /// <summary>
+        /// 粗略估计整句渲染宽度（CJK/全角 1em，ASCII 约 0.6em，空格约 0.3em）
+        /// </summary>
         private static double EstTextWidth(string text, int font)
         {
             if (string.IsNullOrEmpty(text)) return 0;
@@ -342,6 +496,27 @@ namespace KTV_MV_maker
             return w;
         }
 
+        /// <summary>
+        /// 估算一句"唱完"的时间（毫秒）：最后一个字的起始时间 + 一个字长。
+        /// 逐字歌词里句末字的时长常被拉伸到下一句开始（把间奏算进歌词），
+        /// 直接用 line.End 检测不出长间奏，所以末字时长用"最后两个字的时间间隔"估。
+        /// </summary>
+        private static int SungEndMs(LyricLine line)
+        {
+            if (line == null) return 0;
+            int n = (line.Words == null) ? 0 : line.Words.Count;
+            if (n == 0) return line.End;
+            int last = line.Words[n - 1].Start;
+            int tail = 600;
+            if (n >= 2)
+            {
+                int gap = line.Words[n - 1].Start - line.Words[n - 2].Start;
+                if (gap > 0) tail = gap;
+            }
+            if (tail > 2000) tail = 2000;   // 间隔异常大时夹住，避免把间奏也算成演唱
+            return last + Math.Max(1, tail);
+        }
+
         /// <summary>按画面宽度适配字号（仅用于片头标题/词曲行，正文歌词永不缩小）</summary>
         private static int FitFont(string text, int font, int width, int padX)
         {
@@ -349,6 +524,53 @@ namespace KTV_MV_maker
             if (text.Length > maxChars)
                 return Math.Max(10, font * maxChars / text.Length);
             return font;
+        }
+
+        /// <summary>
+        /// 从信息行里取"作词 / 作曲 / 演唱"（标签统一写法）：
+        /// "词：xxx" → "作词：xxx"、"曲：xxx" → "作曲：xxx"；
+        /// 演唱行优先用歌词里的"演唱：xxx"，没有再回退到 ar 字段（如 by2）。
+        /// </summary>
+        private static void CollectCredits(List<LyricLine> metas, string artist,
+            out string lyricist, out string composer, out string singer)
+        {
+            lyricist = null;
+            composer = null;
+            singer = null;
+            if (metas != null)
+            {
+                foreach (LyricLine m in metas)
+                {
+                    string t = (m.FullText ?? "").Trim();
+                    if (t.Length == 0) continue;
+                    string v;
+                    if (lyricist == null && TakeCredit(t, "作词", out v)) { lyricist = v; continue; }
+                    if (composer == null && TakeCredit(t, "作曲", out v)) { composer = v; continue; }
+                    if (singer == null &&
+                        (TakeCredit(t, "演唱者", out v) || TakeCredit(t, "演唱", out v) || TakeCredit(t, "歌手", out v)))
+                    {
+                        singer = v;
+                        continue;
+                    }
+                    if (lyricist == null && TakeCredit(t, "词", out v)) { lyricist = v; continue; }
+                    if (composer == null && TakeCredit(t, "曲", out v)) composer = v;
+                }
+            }
+            if (string.IsNullOrEmpty(singer)) singer = artist;
+        }
+
+        /// <summary>匹配"标签：值"（全角/半角冒号均可），返回值（去掉两端空白）</summary>
+        private static bool TakeCredit(string text, string label, out string value)
+        {
+            value = null;
+            if (!text.StartsWith(label, StringComparison.Ordinal)) return false;
+            string rest = text.Substring(label.Length).TrimStart(' ', '\t', '　');
+            if (rest.Length == 0) return false;
+            if (rest[0] != '：' && rest[0] != ':') return false;
+            rest = rest.Substring(1).Trim();
+            if (rest.Length == 0) return false;
+            value = rest;
+            return true;
         }
 
         /// <summary>

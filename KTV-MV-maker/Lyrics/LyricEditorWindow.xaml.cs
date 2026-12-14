@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Text;
 
 namespace KTV_MV_maker
 {
@@ -111,6 +112,79 @@ namespace KTV_MV_maker
             _applied = true;
             _textBackup = null;   // 已确认，不再还原
             DialogResult = true;
+        }
+
+        // ---------------- 右键菜单：复制 / 全选 / 删除 ----------------
+
+        /// <summary>选中的行（按序号从小到大排，复制出来的顺序和列表一致）</summary>
+        private List<LyricEditRow> SelectedRows()
+        {
+            List<LyricEditRow> sel = new List<LyricEditRow>();
+            foreach (object o in grid.SelectedItems) if (o is LyricEditRow) sel.Add((LyricEditRow)o);
+            sel.Sort(delegate(LyricEditRow a, LyricEditRow b) { return a.Index.CompareTo(b.Index); });
+            return sel;
+        }
+
+        /// <summary>
+        /// 右键点在没选中的行上时，先把选中改成这一行（和资源管理器一致），
+        /// 点在已选中的多行内部则保留原来的多选，方便直接复制多行。
+        /// </summary>
+        private void Grid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            DataGridRow row = ItemsControl.ContainerFromElement(grid, (DependencyObject)e.OriginalSource) as DataGridRow;
+            if (row == null) return;
+            if (row.IsSelected) return;
+            grid.SelectedItems.Clear();
+            row.IsSelected = true;
+            grid.CurrentItem = row.Item;
+        }
+
+        private void Grid_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                CopySelected(false);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                grid.SelectAll();
+                e.Handled = true;
+            }
+        }
+
+        private void MenuCopy_Click(object sender, RoutedEventArgs e) { CopySelected(false); }
+        private void MenuCopyWithTime_Click(object sender, RoutedEventArgs e) { CopySelected(true); }
+        private void MenuSelectAll_Click(object sender, RoutedEventArgs e) { grid.SelectAll(); }
+        private void MenuDelete_Click(object sender, RoutedEventArgs e) { BtnDelete_Click(sender, e); }
+
+        /// <summary>复制选中行歌词（单行或多行，按列表顺序，每行一条）；withTime 时前面加 [时间]</summary>
+        private void CopySelected(bool withTime)
+        {
+            List<LyricEditRow> sel = SelectedRows();
+            if (sel.Count == 0)
+            {
+                MessageBox.Show(this, "请先在列表里选中要复制的歌词行（按住 Ctrl / Shift 可多选）。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            foreach (LyricEditRow r in sel)
+            {
+                if (sb.Length > 0) sb.AppendLine();
+                if (withTime) sb.Append("[").Append(r.TimeText).Append("] ");
+                sb.Append(r.Text);
+            }
+            try
+            {
+                Clipboard.SetText(sb.ToString());
+                if (txtCount != null)
+                    txtCount.Text = "已复制 " + sel.Count + " 行到剪贴板";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "复制到剪贴板失败：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private void BtnCancel_Click(object sender, RoutedEventArgs e)

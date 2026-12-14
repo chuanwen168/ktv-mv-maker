@@ -2,10 +2,12 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
@@ -26,6 +28,26 @@ namespace KTV_MV_maker
         private Process _ffplayProcess;         // ffplay 外部预览进程（独立窗口）
         private VlcPlayer _vlc = new VlcPlayer();// LibVLC 内嵌播放器（全格式解码）
         private MvExporter _exporter = new MvExporter();
+        // 字体下拉（fonts 目录扫描结果）与当前选中字体
+        private System.Collections.Generic.List<FontEntry> _fontEntries;
+        private FontEntry _selectedFont;
+        /// <summary>本地字体（Windows 已安装）选中的那一个；与 _selectedFont 互斥</summary>
+        private FontEntry _selectedLocalFont;
+        /// <summary>程序在里面改下拉框选中项时置 true，避免 SelectionChanged 互相打架</summary>
+        private bool _fontSync;
+        private bool _localFontsLoaded;
+        /// <summary>片头歌名单独使用的字体；null 或族名为空 = 跟随正文字体</summary>
+        private FontEntry _titleFont;
+        /// <summary>程序在同步「歌名字体」下拉时置 true，避免 SelectionChanged 递归</summary>
+        private bool _titleFontSync;
+        /// <summary>「歌名字体」下拉里是否已经并入本机已装字体（第一次展开时才去读注册表）</summary>
+        private bool _titleFontSystemLoaded;
+        // 水印效果预览：真实视频帧 + 按参数叠加的水印
+        private double _wmImageAspect;          // 水印图片 高/宽
+        private int _wmFrameSeq;                // 抓帧请求序号（只认最新一次）
+        private string _wmImagePath;            // 当前水印图片路径（避免重复解码）
+        private string _wmFramePath;            // 当前预览底图文件
+        private int _wmOutWidth;                // 导出画面宽度（水印边距换算用）
 
         // 歌词自定义样式（默认：未唱白色、已唱金色）
         private System.Drawing.Color _textColor = System.Drawing.Color.White;
@@ -43,9 +65,56 @@ namespace KTV_MV_maker
         private int _probeW, _probeH;
         private double _probeDur;
 
+        // 标记第一句开唱：换字幕需要重启播放器，重启后要跳回的位置（-1 表示无需跳回）
+        private long _pendingSeekMs = -1;
+        private bool _pendingSeekPause;
+        private int _pendingSeekStage;
+        // 预览字幕文件序号：每次用新文件名，避免覆盖 libvlc/libass 可能仍占用的旧文件
+        private int _assSeq;
+        private string _lastPreviewAssPath;
+
+        // ---------------- 深色 / 浅色主题 ----------------
+        private bool _lightTheme;
+        /// <summary>音频转码窗口（非模态，跟着主窗口走）</summary>
+        private AudioConvertWindow _audioWin;
+        /// <summary>伴奏分离窗口（非模态）</summary>
+        private SeparateWindow _sepWin;
+        private MixTrackWindow _mixWin;
+        /// <summary>一键制作窗口（非模态）</summary>
+
+        private TaskQueueWindow _queueWin;        // 字幕队列窗口
+        private TaskQueueWindow _oneClickQueueWin; // 一键制作队列窗口
+
+        /// <summary>
+        /// 整套换色：色板集中在 ThemePalette（主窗/批量窗/音频转码窗共用），
+        /// 界面所有颜色都是 DynamicResource 引用，替换资源后立即生效，不重建窗口、不打断播放。
+        /// </summary>
+        private void ApplyTheme(bool light)
+        {
+            _lightTheme = light;
+            ThemePalette.Fill(Resources, light);
+
+            Background = (Brush)Resources["Bg"];
+            Foreground = (Brush)Resources["Text"];
+
+            if (btnTheme != null)
+            {
+                btnTheme.Content = light ? "深色" : "浅色";
+                btnTheme.ToolTip = light ? "当前浅色，点击切回深色" : "当前深色，点击切到浅色";
+            }
+        }
+
+        private void BtnTheme_Click(object sender, RoutedEventArgs e)
+        {
+            ApplyTheme(!_lightTheme);
+            ThemePalette.SavePref(_lightTheme);
+            txtLog.Text = _lightTheme ? "已切换到浅色主题" : "已切换到深色主题";
+        }
+
         public Window1()
         {
             InitializeComponent();
+            ApplyTheme(ThemePalette.LoadPref());   // 启动时恢复上次的深/浅主题
 
             _timer = new DispatcherTimer();
             _timer.Interval = TimeSpan.FromMilliseconds(80);
@@ -59,6 +128,15 @@ namespace KTV_MV_maker
             // 绿色便携：ffmpeg 默认取程序目录
             txtFfmpeg.Text = AppPaths.Combine("ffmpeg.exe");
 
+            // 任务队列按钮上的计数器跟随队列变化
+            TaskQueueService.Changed += QueueChanged;
+            UpdateQueueBadge();
+
+            // 播放器异步重建：真正开播后再刷新状态文字（旧播放器要先完全释放，UI 不会卡住）
+            _vlc.Started += Vlc_Started;
+
+            CleanupPreviewAss();   // 清掉上次运行留下的预览字幕（每次预览都会按序号重新生成）
+
             if (!VlcPlayer.IsAvailable())
             {
                 txtStatus.Text = "提示：未找到播放库（程序目录 libvlc\\，LibVLC），播放预览不可用（合成不受影响）。";
@@ -68,11 +146,890 @@ namespace KTV_MV_maker
             UpdateColorButton(btnTextColor, _textColor, "未唱");
             UpdateColorButton(btnKaraokeColor, _karaokeColor, "已唱");
             UpdateColorButton(btnCountdownColor, _countdownColor, "倒计时");
-            UpdateColorButton(btnTitleColor, _titleColor, "标题");
+            UpdateColorButton(btnTitleColor, _titleColor, "歌名");
             UpdateEffectHint();
+            ChkInfo_CheckedChanged(null, null);   // 片头信息开关初始状态（关闭时标题颜色按钮禁用）
+            LoadFonts();                          // 字体下拉：fonts 目录里有几个列几个
+            ChkWatermark_Checked(null, null);
+            ChkSoftSub_Checked(null, null);
         }
 
-        // ---------------- 卡拉OK特效 / 开唱倒计时 ----------------
+        /// <summary>清理临时目录里的预览字幕文件（preview_*.ass，退出/启动时顺手删，失败无所谓）</summary>
+        private void CleanupPreviewAss()
+        {
+            try
+            {
+                string dir = _exporter.TempDir;
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+                foreach (string f in Directory.GetFiles(dir, "preview_*.ass"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+                foreach (string f in Directory.GetFiles(dir, "wm_frame_*.jpg"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        // ---------------- 字体 / 输出画面 / 水印 / 批量 ----------------
+
+        /// <summary>扫描 fonts 目录并填充字体下拉框（保留上次选择）</summary>
+        private void LoadFonts()
+        {
+            if (cmbFont == null) return;
+            string keep = _selectedFont == null ? null : _selectedFont.FilePath;
+            _fontEntries = FontCatalog.Scan(AppPaths.Combine("fonts"));
+            cmbFont.Items.Clear();
+            int sel = 0;
+            for (int i = 0; i < _fontEntries.Count; i++)
+            {
+                FontEntry e = _fontEntries[i];
+                cmbFont.Items.Add(e);
+                if (keep != null && string.Equals(e.FilePath, keep, StringComparison.OrdinalIgnoreCase)) sel = i;
+            }
+            if (cmbFont.Items.Count > 0)
+            {
+                _fontSync = true;
+                try { cmbFont.SelectedIndex = sel; } finally { _fontSync = false; }
+                _selectedFont = _fontEntries[sel];
+            }
+            else
+            {
+                _selectedFont = null;
+            }
+
+            LoadTitleFonts(false);   // 「歌名字体」下拉跟随同一批字体（本机字体等展开时再补）
+        }
+
+        /// <summary>
+        /// 填充「歌名字体」下拉：第一项固定为「跟随正文字体」，其后是 fonts 目录字体，
+        /// withSystem=true 时再并入本机已装字体（读注册表，只在第一次展开下拉时做）。
+        /// </summary>
+        private void LoadTitleFonts(bool withSystem)
+        {
+            if (cmbTitleFont == null) return;
+            string keep = (_titleFont == null || string.IsNullOrEmpty(_titleFont.FamilyName))
+                ? "" : _titleFont.FamilyName;
+
+            _titleFontSync = true;
+            try
+            {
+                cmbTitleFont.Items.Clear();
+                cmbTitleFont.Items.Add(new FontEntry { Display = "跟随正文字体", FamilyName = "", FilePath = "" });
+
+                int sel = 0;
+                System.Collections.Generic.List<FontEntry> dir = FontCatalog.Scan(AppPaths.Combine("fonts"));
+                for (int i = 0; i < dir.Count; i++)
+                {
+                    cmbTitleFont.Items.Add(dir[i]);
+                    if (keep.Length > 0 && string.Equals(dir[i].FamilyName, keep, StringComparison.OrdinalIgnoreCase))
+                        sel = cmbTitleFont.Items.Count - 1;
+                }
+                if (withSystem)
+                {
+                    System.Collections.Generic.List<FontEntry> sys = FontCatalog.ScanSystem();
+                    for (int i = 0; i < sys.Count; i++)
+                    {
+                        FontEntry e = new FontEntry();
+                        e.FamilyName = sys[i].FamilyName;
+                        e.FilePath = sys[i].FilePath;
+                        e.IsSystem = true;
+                        e.Display = "本机 · " + sys[i].Display;
+                        cmbTitleFont.Items.Add(e);
+                        if (keep.Length > 0 && string.Equals(e.FamilyName, keep, StringComparison.OrdinalIgnoreCase))
+                            sel = cmbTitleFont.Items.Count - 1;
+                    }
+                }
+                cmbTitleFont.SelectedIndex = sel;
+            }
+            finally { _titleFontSync = false; }
+
+            _titleFont = cmbTitleFont.SelectedItem as FontEntry;
+            if (_titleFont != null && string.IsNullOrEmpty(_titleFont.FamilyName)) _titleFont = null;
+        }
+
+        /// <summary>第一次展开「歌名字体」时把本机已装字体并进来（读注册表，避免启动变慢）</summary>
+        private void CmbTitleFont_DropDownOpened(object sender, EventArgs e)
+        {
+            if (_titleFontSystemLoaded) return;
+            _titleFontSystemLoaded = true;
+            LoadTitleFonts(true);
+        }
+
+        /// <summary>换片头歌名字体：立即重排预览字幕，让片头那行马上变样</summary>
+        private void CmbTitleFont_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            if (_titleFontSync) return;
+            FontEntry fe = cmbTitleFont == null ? null : cmbTitleFont.SelectedItem as FontEntry;
+            _titleFont = (fe == null || string.IsNullOrEmpty(fe.FamilyName)) ? null : fe;
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+        }
+
+        /// <summary>片头歌名字体族名（空=跟随正文字体）</summary>
+        private string CurrentTitleFontName()
+        {
+            return (_titleFont == null || string.IsNullOrEmpty(_titleFont.FamilyName)) ? "" : _titleFont.FamilyName;
+        }
+
+        /// <summary>歌名字号的滑块显示（拖动时只更新数字，和正文字号滑块一致）</summary>
+        private void SldTitleFont_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (txtTitleFontVal != null) txtTitleFontVal.Text = (int)sldTitleFont.Value + " px";
+        }
+
+        /// <summary>歌名字号（永远单独设置，不再跟随正文字号）</summary>
+        private int ReadTitleFontSize()
+        {
+            return Math.Max(24, Math.Min(240, (int)(sldTitleFont == null ? 90 : sldTitleFont.Value)));
+        }
+
+        /// <summary>片头整块高低（底边占画面高度的比例）</summary>
+        private double ReadIntroBottomRatio()
+        {
+            double v = sldIntroPos == null ? 88 : sldIntroPos.Value;
+            if (v < 50) v = 50;
+            if (v > 95) v = 95;
+            return v / 100.0;
+        }
+
+        private void SldIntroPos_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (txtIntroPosVal != null) txtIntroPosVal.Text = (int)sldIntroPos.Value + "%";
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+        }
+
+        /// <summary>片头「作者：」行内容（空=不显示）</summary>
+        private string ReadAuthorText()
+        {
+            if (txtAuthor == null || chkAuthor == null || chkAuthor.IsChecked != true) return "";
+            return (txtAuthor.Text ?? "").Trim();
+        }
+
+        private void TxtAuthor_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+        {
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+        }
+
+        /// <summary>导入字体：复制到程序 fonts 目录并刷新下拉（绿色便携，换机器不掉字体）</summary>
+        private void BtnBrowseFont_Click(object sender, RoutedEventArgs e)
+        {
+            OpenFileDialog dlg = new OpenFileDialog();
+            dlg.Title = "选择字幕字体";
+            dlg.Filter = "字体文件|*.ttf;*.otf;*.ttc|所有文件|*.*";
+            if (dlg.ShowDialog(this) != true) return;
+
+            string src = dlg.FileName;
+            if (FontCatalog.FamilyNameOf(src) == null)
+            {
+                MessageBox.Show(this, "这个文件读不出字体族名，可能不是有效的字体文件。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            try
+            {
+                string dir = AppPaths.Combine("fonts");
+                Directory.CreateDirectory(dir);
+                string dst = Path.Combine(dir, Path.GetFileName(src));
+                if (!string.Equals(Path.GetFullPath(src), Path.GetFullPath(dst), StringComparison.OrdinalIgnoreCase))
+                    File.Copy(src, dst, true);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "复制字体失败：" + ex.Message + "\n（仍可直接使用该字体，但换机器后可能丢失）",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                FontEntry direct = FontCatalog.MakeEntry(src);
+                if (direct != null)
+                {
+                    _selectedFont = direct;
+                    cmbFont.Items.Add(direct);
+                    cmbFont.SelectedItem = direct;
+                }
+                return;
+            }
+            _selectedFont = FontCatalog.MakeEntry(Path.Combine(AppPaths.Combine("fonts"), Path.GetFileName(src)));
+            LoadFonts();
+            txtStatus.Text = "字体已导入：" + Path.GetFileName(src);
+        }
+
+        /// <summary>
+        /// 扫描本机已安装字体，填充「本地字体」下拉（首次打开「其他」页时才扫，避免拖慢启动）。
+        /// 这一路是关键：内嵌预览用 libvlc 的 libass，它只认系统已装字体，选这里的字体预览立刻就能看到。
+        /// </summary>
+        private void LoadLocalFonts()
+        {
+            if (cmbLocalFont == null || _localFontsLoaded) return;
+            _localFontsLoaded = true;
+            System.Collections.Generic.List<FontEntry> list = FontCatalog.ScanSystem();
+            FontEntry keep = _selectedLocalFont;
+            cmbLocalFont.Items.Clear();
+            int sel = -1;
+            for (int i = 0; i < list.Count; i++)
+            {
+                cmbLocalFont.Items.Add(list[i]);
+                if (keep != null && string.Equals(list[i].FamilyName, keep.FamilyName, StringComparison.OrdinalIgnoreCase))
+                    sel = i;
+            }
+            _fontSync = true;
+            try { cmbLocalFont.SelectedIndex = sel; } finally { _fontSync = false; }
+        }
+
+        /// <summary>选中「字体（fonts 目录）」下拉：清掉本地字体选择，两者只用其一</summary>
+        private void CmbFont_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            if (_fontSync) return;
+            FontEntry fe = cmbFont == null ? null : cmbFont.SelectedItem as FontEntry;
+            if (fe == null) return;
+            _selectedFont = fe;
+            _fontSync = true;
+            try { if (cmbLocalFont != null) cmbLocalFont.SelectedIndex = -1; } finally { _fontSync = false; }
+            ApplyFontChange();
+        }
+
+        /// <summary>选中「本地字体」下拉：清掉 fonts 目录选择，并让预览马上按新字体重排</summary>
+        private void CmbLocalFont_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            if (_fontSync) return;
+            FontEntry fe = cmbLocalFont == null ? null : cmbLocalFont.SelectedItem as FontEntry;
+            if (fe == null) return;
+            _selectedLocalFont = fe;
+            _fontSync = true;
+            try { if (cmbFont != null) cmbFont.SelectedIndex = -1; } finally { _fontSync = false; }
+            ApplyFontChange();
+        }
+
+        /// <summary>
+        /// 换字体的统一收尾：状态栏说明来源 + 立即重建预览字幕。
+        /// libvlc 不支持中途换字幕源，只能重启播放器，所以会短暂重载并跳回原播放位置。
+        /// </summary>
+        private void ApplyFontChange()
+        {
+            FontEntry fe = SelectedFontEntry();
+            if (txtStatus != null)
+            {
+                if (fe == null) txtStatus.Text = "字幕字体：程序自带（阿里巴巴普惠体 3.0）";
+                else if (fe.IsSystem) txtStatus.Text = "字幕字体：" + fe.FamilyName + "（本机已装字体，预览与导出一致）";
+                else txtStatus.Text = "字幕字体：" + fe.FamilyName + "（fonts 目录字体文件：导出用它，预览要生效请点「装到本机」）";
+            }
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+        }
+
+        /// <summary>把选中的导入字体装到当前用户：装完内嵌预览才能按它渲染</summary>
+        private void BtnInstallFont_Click(object sender, RoutedEventArgs e)
+        {
+            FontEntry fe = (cmbFont == null ? null : cmbFont.SelectedItem as FontEntry) ?? _selectedFont;
+            if (fe == null || string.IsNullOrEmpty(fe.FilePath))
+            {
+                MessageBox.Show(this, "请先在上面的「字体」下拉里选中要安装的字体（fonts 目录里的 ttf/otf）。\n\n如果只是想换个字体看效果，直接用右边「本地字体」下拉选本机已装字体最快。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (FontCatalog.IsInstalled(fe.FamilyName))
+            {
+                MessageBox.Show(this, "该字体（" + fe.FamilyName + "）已经装在本机了，可以直接在「本地字体」下拉里选它。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                SelectLocalFont(fe.FamilyName);
+                return;
+            }
+            string err;
+            if (!FontInstaller.Install(fe.FilePath, fe.FamilyName, out err))
+            {
+                MessageBox.Show(this, "安装到本机失败：" + err + "\n\n可以手动双击字体文件，选「安装」后再回到这里选「本地字体」。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            FontCatalog.ClearSystemCache();
+            _localFontsLoaded = false;
+            LoadLocalFonts();
+            SelectLocalFont(fe.FamilyName);
+            txtStatus.Text = "已安装到本机：" + fe.FamilyName + "（预览沿用「本地字体」这一项；如果画面还是旧字体，重启程序即可）";
+        }
+
+        /// <summary>在「本地字体」下拉里选中指定族名（装完字体后自动切过去，预览立刻生效）</summary>
+        private void SelectLocalFont(string familyName)
+        {
+            if (cmbLocalFont == null || string.IsNullOrEmpty(familyName)) return;
+            for (int i = 0; i < cmbLocalFont.Items.Count; i++)
+            {
+                FontEntry e = cmbLocalFont.Items[i] as FontEntry;
+                if (e == null) continue;
+                if (!string.Equals(e.FamilyName, familyName, StringComparison.OrdinalIgnoreCase)) continue;
+                cmbLocalFont.SelectedIndex = i;
+                return;
+            }
+        }
+
+        /// <summary>当前选中字体：本地已装字体优先，其次 fonts 目录字体，都没有就返回 null（用程序自带）</summary>
+        private FontEntry SelectedFontEntry()
+        {
+            FontEntry local = cmbLocalFont == null ? null : cmbLocalFont.SelectedItem as FontEntry;
+            if (local != null) return local;
+            FontEntry e = cmbFont == null ? null : cmbFont.SelectedItem as FontEntry;
+            if (e != null) return e;
+            return _selectedFont;
+        }
+
+        /// <summary>预览/导出共用的 ASS 字体族名</summary>
+        private string CurrentFontName()
+        {
+            FontEntry e = SelectedFontEntry();
+            return e == null ? AssBuilder.DefaultFontName : e.FamilyName;
+        }
+
+        /// <summary>选择水印图片</summary>
+        private void BtnBrowseWatermark_Click(object sender, RoutedEventArgs e)
+        {
+            OpenFileDialog dlg = new OpenFileDialog();
+            dlg.Title = "选择水印图片（PNG 透明底最佳）";
+            dlg.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*";
+            if (dlg.ShowDialog(this) == true)
+            {
+                txtWatermark.Text = dlg.FileName;
+                LoadWatermarkPreview(dlg.FileName);
+                if (chkWatermark != null && chkWatermark.IsChecked != true) chkWatermark.IsChecked = true;
+            }
+        }
+
+        /// <summary>
+        /// 读取水印图片：记下宽高比并挂到预览画面上。
+        /// 不再只是小缩略图，水印会按「位置 / 宽% / 不透明度」叠到真实视频帧上，跟导出结果对应。
+        /// </summary>
+        private void LoadWatermarkPreview(string path)
+        {
+            if (imgWmOverlay == null) return;
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    imgWmOverlay.Source = null;
+                    _wmImagePath = null;
+                    _wmImageAspect = 0;
+                    UpdateWmOverlay();
+                    return;
+                }
+                if (string.Equals(path, _wmImagePath, StringComparison.OrdinalIgnoreCase) && imgWmOverlay.Source != null)
+                {
+                    UpdateWmOverlay();
+                    return;   // 同一张图不重复解码
+                }
+                BitmapImage bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.UriSource = new Uri(path);
+                bmp.EndInit();
+                bmp.Freeze();
+                _wmImageAspect = bmp.PixelWidth > 0 ? (double)bmp.PixelHeight / bmp.PixelWidth : 0.5;
+                imgWmOverlay.Source = bmp;
+                _wmImagePath = path;
+            }
+            catch
+            {
+                imgWmOverlay.Source = null;
+                _wmImagePath = null;
+                _wmImageAspect = 0;
+            }
+            UpdateWmOverlay();
+        }
+
+        /// <summary>手动输入/粘贴水印图片路径时也立刻刷新效果预览</summary>
+        private void TxtWatermark_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+        {
+            if (imgWmOverlay == null) return;
+            string p = txtWatermark == null ? "" : txtWatermark.Text.Trim();
+            if (p.Length > 0 && File.Exists(p)) LoadWatermarkPreview(p);
+            else UpdateWmOverlay();
+        }
+
+        /// <summary>
+        /// 把水印叠到预览画面上：算法与 ffmpeg overlay 对齐
+        /// （宽 = 画面宽度 × 宽%；边距 = 导出时的 24px 按输出宽度折算；不透明度直接映射）。
+        /// </summary>
+        private void UpdateWmOverlay()
+        {
+            if (imgWmOverlay == null || wmPreviewHost == null) return;
+            bool on = chkWatermark != null && chkWatermark.IsChecked == true;
+            string path = txtWatermark == null ? "" : txtWatermark.Text.Trim();
+            if (!on || path.Length == 0 || !File.Exists(path))
+            {
+                imgWmOverlay.Visibility = Visibility.Collapsed;
+                return;
+            }
+            if (imgWmOverlay.Source == null) { LoadWatermarkPreview(path); return; }
+
+            // 水印宽度按百分比缩放（导出的 5%~80% 限制保持一致）
+            int pct = ParseIntRange(txtWmWidth == null ? "" : txtWmWidth.Text, 18, 5, 80);
+            double boxW = wmPreviewHost.ActualWidth;
+            if (boxW <= 1) boxW = 234;
+            double w = boxW * pct / 100.0;
+            if (w < 6) w = 6;
+            imgWmOverlay.Width = w;
+            imgWmOverlay.Height = (_wmImageAspect > 0 ? w * _wmImageAspect : w * 0.5);
+
+            imgWmOverlay.Opacity = ParseIntRange(txtWmAlpha == null ? "" : txtWmAlpha.Text, 60, 0, 100) / 100.0;
+
+            // 九宫格：0-2 上排、3-5 中排、6-8 下排；每排左/中/右
+            int idx = cmbWmPos == null ? 8 : Math.Max(0, Math.Min(8, cmbWmPos.SelectedIndex));
+            double m = boxW * WmMarginRatio();
+            imgWmOverlay.HorizontalAlignment = (idx % 3 == 0) ? HorizontalAlignment.Left
+                                             : (idx % 3 == 1) ? HorizontalAlignment.Center
+                                                              : HorizontalAlignment.Right;
+            imgWmOverlay.VerticalAlignment = (idx < 3) ? VerticalAlignment.Top
+                                            : (idx < 6) ? VerticalAlignment.Center
+                                                        : VerticalAlignment.Bottom;
+            imgWmOverlay.Margin = new Thickness((idx % 3 == 0) ? m : 0,
+                                                (idx < 3) ? m : 0,
+                                                (idx % 3 == 2) ? m : 0,
+                                                (idx >= 6) ? m : 0);
+            imgWmOverlay.Visibility = Visibility.Visible;
+        }
+
+        /// <summary>导出时水印边距是画面宽度上的 24px；预览按同样的比例折算，位置看起来才一致</summary>
+        private double WmMarginRatio()
+        {
+            int tw = _wmOutWidth;
+            switch (ReadSizeMode())
+            {
+                case OutputSizeMode.Hd1080: tw = 1920; break;
+                case OutputSizeMode.Hd720: tw = 1280; break;
+                case OutputSizeMode.Hd480: tw = 854; break;
+            }
+            if (tw <= 0) tw = 1920;
+            return 24.0 / tw;
+        }
+
+        /// <summary>位置/宽度/不透明度改了 → 预览立刻重排（不重新抓帧）</summary>
+        private void WmParam_Changed(object sender, RoutedEventArgs e)
+        {
+            UpdateWmOverlay();
+        }
+
+        /// <summary>「取当前画面」：按当前播放位置重新抓一帧当预览底图</summary>
+        private void BtnWmFrame_Click(object sender, RoutedEventArgs e)
+        {
+            RefreshWmFrame();
+        }
+
+        /// <summary>
+        /// 抓一帧当前视频画面做水印预览底图（后台跑 ffmpeg，不卡界面）。
+        /// 有正在播放就用播放位置，没播放就取第 1.2 秒。
+        /// </summary>
+        private void RefreshWmFrame()
+        {
+            if (imgWmFrame == null) return;
+            string src = txtVideo == null ? "" : txtVideo.Text.Trim();
+            if (src.Length == 0 || !File.Exists(src))
+            {
+                imgWmFrame.Source = null;
+                if (txtWmPrevTip != null)
+                {
+                    txtWmPrevTip.Text = "先选好视频，这里显示实际画面";
+                    txtWmPrevTip.Visibility = Visibility.Visible;
+                }
+                return;
+            }
+
+            long pos = (_vlc != null && _vlc.GetLength() > 0) ? _vlc.GetTime() : 1200;
+            int seq = ++_wmFrameSeq;
+            string ffmpeg = txtFfmpeg == null ? "" : txtFfmpeg.Text.Trim();
+            string dir = _exporter.TempDir;
+            string old = _wmFramePath;
+            OutputSizeMode sizeMode = ReadSizeMode();
+            if (txtWmPrevTip != null)
+            {
+                txtWmPrevTip.Text = "正在抓取画面…";
+                txtWmPrevTip.Visibility = Visibility.Visible;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string got = null;
+                int outW = 0;
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    got = MvExporter.CaptureFrame(ffmpeg, src, pos, Path.Combine(dir, "wm_frame_" + seq + ".jpg"));
+
+                    // 顺手探一下子分辨率：水印边距要按输出宽度折算，位置才和导出对上
+                    int vw, vh;
+                    double dur;
+                    if (_exporter.ProbeVideo(src, out vw, out vh, out dur))
+                    {
+                        int tw, th;
+                        MvExporter.ComputeTargetSize(vw, vh, sizeMode, out tw, out th);
+                        outW = tw;
+                    }
+                }
+                catch { got = null; }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (seq != _wmFrameSeq) { DeleteQuietly(got); return; }   // 已有更新的请求
+                    if (outW > 0) _wmOutWidth = outW;
+                    if (got == null)
+                    {
+                        if (txtWmPrevTip != null) txtWmPrevTip.Text = "取画面失败（检查 ffmpeg 路径）";
+                        return;
+                    }
+                    try
+                    {
+                        BitmapImage bmp = new BitmapImage();
+                        bmp.BeginInit();
+                        bmp.CacheOption = BitmapCacheOption.OnLoad;
+                        bmp.UriSource = new Uri(got);
+                        bmp.EndInit();
+                        bmp.Freeze();
+                        imgWmFrame.Source = bmp;
+                        if (txtWmPrevTip != null) txtWmPrevTip.Visibility = Visibility.Collapsed;
+                    }
+                    catch { }
+                    if (!string.IsNullOrEmpty(old) && !string.Equals(old, got, StringComparison.OrdinalIgnoreCase))
+                        DeleteQuietly(old);
+                    _wmFramePath = got;
+                    UpdateWmOverlay();
+                }));
+            });
+        }
+
+        private static void DeleteQuietly(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        /// <summary>水印开关：控制相关控件可用状态，并立刻刷新效果预览</summary>
+        private void ChkWatermark_Checked(object sender, RoutedEventArgs e)
+        {
+            bool on = chkWatermark != null && chkWatermark.IsChecked == true;
+            if (txtWatermark != null) txtWatermark.IsEnabled = on;
+            if (cmbWmPos != null) cmbWmPos.IsEnabled = on;
+            if (txtWmWidth != null) txtWmWidth.IsEnabled = on;
+            if (txtWmAlpha != null) txtWmAlpha.IsEnabled = on;
+            if (on && imgWmFrame != null && imgWmFrame.Source == null) RefreshWmFrame();
+            UpdateWmOverlay();
+        }
+
+        /// <summary>内嵌字幕开关：内嵌模式固定 MKV，并把输出后缀同步过去</summary>
+        private void ChkSoftSub_Checked(object sender, RoutedEventArgs e)
+        {
+            bool on = chkSoftSub != null && chkSoftSub.IsChecked == true;
+            if (txtExportHint != null)
+            {
+                txtExportHint.Text = on
+                    ? "内嵌字幕：固定输出 MKV，画面不烧字（可开关字幕）；选 1080p/720p 会重新编码，源分辨率则直接封装"
+                    : "烧录字幕：字幕直接压进画面，任何播放器都能看到";
+            }
+            if (on && txtOut != null)
+            {
+                string p = txtOut.Text.Trim();
+                if (p.Length > 0 && !p.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
+                    txtOut.Text = Path.ChangeExtension(p, ".mkv");
+            }
+        }
+
+        /// <summary>打开「音频转码」窗口：MP3 → AAC（多文件排队，非模态，不挡主界面）</summary>
+        private void BtnAudio_Click(object sender, RoutedEventArgs e)
+        {
+            if (_audioWin != null)
+            {
+                _audioWin.Activate();
+                return;
+            }
+            _audioWin = new AudioConvertWindow(txtFfmpeg.Text.Trim());
+            _audioWin.Owner = this;
+            _audioWin.Closed += delegate { _audioWin = null; };
+            _audioWin.Show();
+        }
+
+        /// <summary>打开「伴奏分离」窗口：本地离线把人声 / 伴奏拆开，可把伴奏合成回原视频</summary>
+        /// <summary>视频混音轨：选视频 + 音频，合成双音轨 mp4</summary>
+        private void BtnMixTrack_Click(object sender, RoutedEventArgs e)
+        {
+            if (_mixWin != null)
+            {
+                _mixWin.Activate();
+                return;
+            }
+            _mixWin = new MixTrackWindow(txtFfmpeg.Text.Trim(), AppPaths.Combine("ffprobe.exe"));
+            _mixWin.Owner = this;
+            _mixWin.Closed += delegate { _mixWin = null; };
+
+            // 主界面已经载入视频时，默认把它填进去，省一步
+            if (!string.IsNullOrWhiteSpace(txtVideo.Text) && File.Exists(txtVideo.Text.Trim()))
+                _mixWin.SetVideo(txtVideo.Text.Trim());
+
+            _mixWin.Show();
+        }
+
+        private void BtnSeparate_Click(object sender, RoutedEventArgs e)
+        {
+            if (_sepWin != null)
+            {
+                _sepWin.Activate();
+                return;
+            }
+            _sepWin = new SeparateWindow(txtFfmpeg.Text.Trim());
+            _sepWin.Owner = this;
+            _sepWin.Closed += delegate { _sepWin = null; };
+
+            // 分离出的"伴奏版视频"可以直接载入预览
+            _sepWin.SetLoadVideoCallback(delegate(string path) { LoadVideoFromOutside(path); });
+
+            // 当前已有视频时，默认把它填进去
+            string cur = txtVideo == null ? "" : txtVideo.Text.Trim();
+            if (!string.IsNullOrEmpty(cur) && File.Exists(cur)) _sepWin.SetInputFile(cur);
+
+            _sepWin.Show();
+        }
+
+        /// <summary>打开「一键制作队列」窗口（里面可以批量添加视频）</summary>
+        private void BtnOneClick_Click(object sender, RoutedEventArgs e)
+        {
+            OpenQueueWindow(true);
+        }
+
+        /// <summary>加入「一键制作」队列：分离伴奏 → 伴奏转 AAC → 烧双排歌词 → 双音轨封装（1 原唱 / 2 伴奏）</summary>
+        private void BtnAddOneClick_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(txtVideo.Text) || !File.Exists(txtVideo.Text))
+            {
+                MessageBox.Show(this, "请先选择存在的视频文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_lyrics == null || _lyrics.Lines.Count == 0)
+            {
+                MessageBox.Show(this, "请先加载歌词文件（一键制作要烧双排歌词）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (string.IsNullOrEmpty(txtOut.Text))
+            {
+                MessageBox.Show(this, "请设置输出文件路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            string reason;
+            if (!SeparatorEngine.IsAvailable(out reason))
+            {
+                MessageBox.Show(this, "伴奏分离引擎不可用：" + reason + "\n\n一键制作需要本地分离模块（plugins\\separator）。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            ExportOptions options = BuildExportOptions();
+            // 双音轨必须是 mp4（MKV 也能放，但这里统一 mp4，播放器/大屏兼容性好）
+            options.SoftSubtitleMkv = false;
+            options.ContainerExt = ".mp4";
+            if (options.WatermarkEnabled && !File.Exists(options.WatermarkPath))
+            {
+                MessageBox.Show(this, "水印图片不存在：" + options.WatermarkPath + "\n请重新选择，或取消勾选「图片水印」。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string outPath = Path.ChangeExtension(txtOut.Text.Trim(), ".mp4");
+
+            // 参数已在编辑面板调好 → 这里只确认分离模型 + 伴奏码率
+            var dlg = new OneClickConfirmWindow(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, "", 128);
+            dlg.Owner = this;
+            if (dlg.ShowDialog() != true) return;
+
+            txtOut.Text = outPath;
+            if (File.Exists(outPath))
+            {
+                if (MessageBox.Show(this, "输出文件已存在，队列执行时会覆盖：\n" + outPath + "\n\n继续加入队列？",
+                                    "确认", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+                    return;
+            }
+
+            TaskQueueService.Add(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, _lyrics,
+                                 true, dlg.ModelFile, dlg.Bitrate, dlg.Denoise, dlg.UseVocalsAsInst);
+            txtLog.Text = "已加入一键制作队列（" + TaskQueueService.Tasks.Count + " 个任务，后台串行执行）。" +
+                          "点顶栏「一键制作队列」查看进度";
+        }
+
+
+        /// <summary>供其他窗口调用：切换当前视频并立即加载预览</summary>
+        public void LoadVideoFromOutside(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            txtVideo.Text = path;
+            BtnPlay_Click(null, null);
+        }
+
+        /// <summary>队列变化时刷新顶栏按钮上的计数</summary>
+        private void QueueChanged(object sender, EventArgs e)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.BeginInvoke(new Action(delegate { QueueChanged(sender, e); }));
+                return;
+            }
+            UpdateQueueBadge();
+        }
+
+        private void UpdateQueueBadge()
+        {
+            int sub = 0, one = 0;
+            for (int i = 0; i < TaskQueueService.Tasks.Count; i++)
+            {
+                if (TaskQueueService.Tasks[i].DualAudio) one++; else sub++;
+            }
+            btnQueue.Content = "字幕队列 " + sub;
+            btnOneClick.Content = "一键制作队列" + (one > 0 ? " " + one : "");
+        }
+
+        /// <summary>打开任务队列窗口（非模态：主界面继续编辑下一首）</summary>
+        private void BtnQueue_Click(object sender, RoutedEventArgs e)
+        {
+            OpenQueueWindow(false);
+        }
+
+        /// <summary>打开队列窗口（oneClick=false 字幕队列 / true 一键制作队列；共用同一后台执行器）</summary>
+        private void OpenQueueWindow(bool oneClick)
+        {
+            TaskQueueWindow win = oneClick ? _oneClickQueueWin : _queueWin;
+            if (win != null)
+            {
+                if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
+                win.Activate();
+                return;
+            }
+            win = new TaskQueueWindow(txtFfmpeg.Text.Trim(), oneClick);
+            win.Owner = this;
+            if (oneClick) { _oneClickQueueWin = win; win.Closed += delegate { _oneClickQueueWin = null; }; }
+            else { _queueWin = win; win.Closed += delegate { _queueWin = null; }; }
+            win.Show();
+        }
+
+        /// <summary>把当前视频 + 歌词 + 这套参数快照加进任务队列（不动主界面状态）</summary>
+        private void BtnAddQueue_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(txtVideo.Text) || !File.Exists(txtVideo.Text))
+            {
+                MessageBox.Show(this, "请先选择存在的视频文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_lyrics == null || _lyrics.Lines.Count == 0)
+            {
+                MessageBox.Show(this, "请先加载歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (string.IsNullOrEmpty(txtOut.Text))
+            {
+                MessageBox.Show(this, "请设置输出文件路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            ExportOptions options = BuildExportOptions();
+            string wantExt = options.SoftSubtitleMkv ? ".mkv" : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
+            if (!txtOut.Text.EndsWith(wantExt, StringComparison.OrdinalIgnoreCase))
+            {
+                txtOut.Text = Path.ChangeExtension(txtOut.Text, wantExt);
+            }
+            if (options.WatermarkEnabled && !File.Exists(options.WatermarkPath))
+            {
+                MessageBox.Show(this, "水印图片不存在：" + options.WatermarkPath + "\n请重新选择，或取消勾选「图片水印」。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            options.ContainerExt = wantExt;
+
+            string outPath = txtOut.Text.Trim();
+            if (File.Exists(outPath))
+            {
+                if (MessageBox.Show(this, "输出文件已存在，队列执行时会覆盖：\n" + outPath + "\n\n继续加入队列？",
+                                    "确认", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+                    return;
+            }
+
+            TaskQueueService.Add(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, _lyrics);
+            txtLog.Text = "已加入字幕队列（" + TaskQueueService.Tasks.Count + " 个任务，后台串行执行）";
+            OpenQueueWindow(false);
+        }
+
+        /// <summary>当前界面设置收集成导出参数（单首导出与批量共用，保证两边一致）</summary>
+        private ExportOptions BuildExportOptions()
+        {
+            ExportOptions options = new ExportOptions();
+            options.ShowNextLine = chkDual.IsChecked == true;
+            switch (cmbQuality.SelectedIndex)
+            {
+                case 0: options.Crf = 18; options.Preset = "medium"; break;
+                case 1: options.Crf = 20; options.Preset = "medium"; break;
+                case 2: options.Crf = 23; options.Preset = "faster"; break;
+                default: options.Crf = 26; options.Preset = "faster"; break;
+            }
+            options.VideoCodec = (cmbFormat.SelectedIndex >= 2) ? "libx265" : "libx264";
+            options.FontSize = (int)sldFont.Value;
+            options.TextColor = ToAssColor(_textColor);
+            options.KaraokeColor = ToAssColor(_karaokeColor);
+            options.TitleColor = ToAssColor(_titleColor);
+            options.TimeOffsetMs = ReadOffsetMs();
+            FontEntry fe = SelectedFontEntry();
+            options.FontName = fe == null ? AssBuilder.DefaultFontName : fe.FamilyName;
+            options.FontFilePath = fe == null ? "" : fe.FilePath;
+            options.TitleFontName = CurrentTitleFontName();
+            options.TitleFontFilePath = _titleFont == null ? "" : _titleFont.FilePath;
+            options.TitleFontSize = ReadTitleFontSize();
+            options.AuthorText = ReadAuthorText();
+            options.IntroBottomRatio = ReadIntroBottomRatio();
+            options.Effect = ReadEffect();
+            options.Countdown = chkCountdown.IsChecked == true;
+            options.CountdownChar = ReadCountdownChar();
+            options.CountdownColor = ToAssColor(_countdownColor);
+            options.ShowInfo = chkInfo.IsChecked == true;
+
+            options.SizeMode = ReadSizeMode();
+            options.SoftSubtitleMkv = chkSoftSub.IsChecked == true;
+            options.UseHardwareAcceleration = chkHwAccel.IsChecked == true;
+            options.ContainerExt = options.SoftSubtitleMkv ? ".mkv" :
+                ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
+
+            options.WatermarkEnabled = chkWatermark.IsChecked == true;
+            options.WatermarkPath = txtWatermark.Text.Trim();
+            options.WatermarkPosition = (WatermarkPos)Math.Max(0, Math.Min(8, cmbWmPos.SelectedIndex));
+            options.WatermarkWidthPercent = ParseIntRange(txtWmWidth.Text, 18, 5, 80);
+            options.WatermarkOpacity = ParseIntRange(txtWmAlpha.Text, 60, 0, 100);
+            return options;
+        }
+
+        private OutputSizeMode ReadSizeMode()
+        {
+            switch (cmbSize.SelectedIndex)
+            {
+                case 1: return OutputSizeMode.Hd1080;
+                case 2: return OutputSizeMode.Hd720;
+                case 3: return OutputSizeMode.Hd480;
+                default: return OutputSizeMode.Source;
+            }
+        }
+
+        /// <summary>参数区标签切换（用 RadioButton 胶囊模拟 Tab，避免默认 TabControl 的浅色模板）</summary>
+        private void NavTab_Checked(object sender, RoutedEventArgs e)
+        {
+            if (panelStyle == null) return;
+            panelStyle.Visibility = (navStyle.IsChecked == true) ? Visibility.Visible : Visibility.Collapsed;
+            panelOut.Visibility = (navOut.IsChecked == true) ? Visibility.Visible : Visibility.Collapsed;
+            panelAlign.Visibility = (navAlign.IsChecked == true) ? Visibility.Visible : Visibility.Collapsed;
+            panelWater.Visibility = (navWater.IsChecked == true) ? Visibility.Visible : Visibility.Collapsed;
+
+            // 字体/水印这两页要现算数据：本地字体列表首次进页才扫（不拖慢启动），水印页进来先抓一帧当底图
+            if (navAlign.IsChecked == true) LoadLocalFonts();
+            if (navWater.IsChecked == true && imgWmFrame != null && imgWmFrame.Source == null) RefreshWmFrame();
+        }
+
+        private static int ParseIntRange(string text, int fallback, int min, int max)
+        {
+            int v;
+            if (!int.TryParse((text == null ? "" : text.Trim()), out v)) return fallback;
+            if (v < min) v = min;
+            if (v > max) v = max;
+            return v;
+        }
+
 
         /// <summary>当前选择的卡拉OK特效</summary>
         private KaraokeEffect ReadEffect()
@@ -196,6 +1153,147 @@ namespace KTV_MV_maker
             return (int)Math.Round(sldOffset.Value);
         }
 
+        /// <summary>把偏移毫秒写回工具栏（秒数输入框 + 滑块）；滑块仅作粗调显示，超出范围时夹取</summary>
+        private void ApplyOffsetMs(int ms)
+        {
+            _offsetSync = true;
+            try
+            {
+                if (txtOffsetSec != null)
+                {
+                    double sec = ms / 1000.0;
+                    txtOffsetSec.Text = (sec > 0 ? "+" : "") + sec.ToString("0.00");
+                }
+                if (sldOffset != null)
+                {
+                    double v = ms;
+                    if (v < sldOffset.Minimum) v = sldOffset.Minimum;
+                    if (v > sldOffset.Maximum) v = sldOffset.Maximum;
+                    sldOffset.Value = v;
+                }
+            }
+            finally { _offsetSync = false; }
+        }
+
+        // ---------------- 标记第一句歌词开唱位置 ----------------
+
+        /// <summary>正文第一句（跳过歌名/词曲等信息行）；全部是信息行时退回第一行</summary>
+        private LyricLine FirstSingLine()
+        {
+            if (_lyrics == null || _lyrics.Lines == null || _lyrics.Lines.Count == 0) return null;
+            foreach (LyricLine l in _lyrics.Lines)
+            {
+                if (!l.IsMeta) return l;
+            }
+            return _lyrics.Lines[0];
+        }
+
+        private void BtnMarkFirst_Click(object sender, RoutedEventArgs e)
+        {
+            MarkFirstLyric();
+        }
+
+        /// <summary>
+        /// 标记第一句开唱：不同 MV 版本会删改副歌/加剧情，第一句在音频里的实际开唱点与 KRC 时间轴不一致。
+        /// 这里取「当前视频播放位置 - 第一句字幕时间」作为整首歌词偏移，写回工具栏偏移栏；
+        /// 点一下即自动暂停，可反复重标，直到第一句对齐。
+        /// </summary>
+        private void MarkFirstLyric()
+        {
+            if (_lyrics == null || _lyrics.Lines.Count == 0)
+            {
+                MessageBox.Show(this, "请先加载歌词文件，再标记第一句开唱位置。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            LyricLine first = FirstSingLine();
+            if (first == null)
+            {
+                MessageBox.Show(this, "歌词里没有可用的正文句子。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            long len = _vlc.GetLength();
+            if (len <= 0)
+            {
+                MessageBox.Show(this, "请先点「加载视频」开始预览，播放/暂停到第一句实际开唱的位置，再点「标记第一句开唱」。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            // 1. 先取点击瞬间的位置再暂停：反过来的话暂停本身的耗时会让位置多走 0.1~0.2 秒
+            long pos = _vlc.GetTime();
+            if (pos < 0) pos = 0;
+            if (pos > len) pos = len;
+            _vlc.SetPaused(true);
+
+            // 2. 偏移 = 视频实际开唱位置 - 第一句字幕时间（负=歌词提前，正=歌词延后），按 10ms 取整
+            int offset = (int)Math.Round((pos - first.Start) / 10.0) * 10;
+            ApplyOffsetMs(offset);
+
+            // 3. 只算数、只写回工具栏：不重建字幕、不重载播放器（重载会卡 0.几秒，影响微调手感）
+            //    想在画面里看效果时，点「刷新预览」或重新「加载视频」即可
+            string preview = first.FullText;
+            if (preview.Length > 14) preview = preview.Substring(0, 14) + "…";
+            txtOffsetHint.Text = string.Format("第一句「{0}」字幕 {1:0.00}s ↔ 视频 {2:0.00}s　→ 偏移 {3}{4:0.00}s（{3}{5} ms）",
+                preview, first.Start / 1000.0, pos / 1000.0,
+                offset > 0 ? "+" : "", offset / 1000.0, offset);
+            txtStatus.Text = string.Format("已标记第一句开唱，偏移 {0}{1} ms 已写入「歌词偏移」（可直接改秒数微调；看效果点「刷新预览」）",
+                offset > 0 ? "+" : "", offset);
+        }
+
+        /// <summary>偏移归零（只改数值，不重载播放器）</summary>
+        private void BtnOffsetReset_Click(object sender, RoutedEventArgs e)
+        {
+            ApplyOffsetMs(0);
+            txtOffsetHint.Text = "偏移已归零：歌词时间轴与 KRC 完全一致（看效果点「刷新预览」）";
+            txtStatus.Text = "歌词偏移已归零。";
+        }
+
+        /// <summary>手动刷新预览字幕：按当前偏移重建 ASS，并跳回原位置（会短暂重载播放器）</summary>
+        private void BtnRefreshPreview_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lyrics == null || _lyrics.Lines.Count == 0)
+            {
+                MessageBox.Show(this, "请先加载歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_vlc.GetLength() <= 0)
+            {
+                MessageBox.Show(this, "请先点「加载视频」开始预览。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            long pos = _vlc.GetTime();
+            RefreshPreviewSubtitle(pos, true);   // 重载后停在原位置，便于逐句核对
+            txtStatus.Text = "预览字幕已按当前偏移重建（已停回原位置）。";
+        }
+
+        /// <summary>快捷键：F2=标记第一句开唱，Ctrl+0=偏移归零</summary>
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.F2)
+            {
+                MarkFirstLyric();
+                e.Handled = true;
+            }
+            else if ((e.Key == Key.D0 || e.Key == Key.NumPad0) && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                BtnOffsetReset_Click(sender, e);
+                e.Handled = true;
+            }
+        }
+
+        /// <summary>片头信息开关：关闭后不显示歌名/词曲/演唱，标题颜色按钮同时禁用</summary>
+        private void ChkInfo_CheckedChanged(object sender, RoutedEventArgs e)
+        {
+            bool on = chkInfo != null && chkInfo.IsChecked == true;
+            if (btnTitleColor != null) btnTitleColor.IsEnabled = on;
+            if (cmbTitleFont != null) cmbTitleFont.IsEnabled = on;
+            if (chkAuthor != null) chkAuthor.IsEnabled = on;
+            if (txtAuthor != null) txtAuthor.IsEnabled = on;
+            if (sldTitleFont != null) sldTitleFont.IsEnabled = on;
+        }
+
         /// <summary>选择开场标题/词曲信息行颜色</summary>
         private void BtnTitleColor_Click(object sender, RoutedEventArgs e)
         {
@@ -206,7 +1304,7 @@ namespace KTV_MV_maker
                 if (dlg.ShowDialog() == WinForms.DialogResult.OK)
                 {
                     _titleColor = dlg.Color;
-                    UpdateColorButton(btnTitleColor, _titleColor, "标题");
+                    UpdateColorButton(btnTitleColor, _titleColor, "歌名");
                 }
             }
         }
@@ -245,6 +1343,8 @@ namespace KTV_MV_maker
         private void UpdateColorButton(System.Windows.Controls.Button btn, System.Drawing.Color c, string label)
         {
             btn.Background = new SolidColorBrush(Color.FromArgb(c.A, c.R, c.G, c.B));
+            // 深色主题下按底色亮度自动选黑/白文字，避免白底白字看不见色值
+            btn.Foreground = (c.R + c.G + c.B > 420) ? Brushes.Black : Brushes.White;
             string hex = string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
             btn.Content = hex;
             btn.ToolTip = "点击选择" + label + "歌词颜色（当前 " + hex + "）";
@@ -263,24 +1363,165 @@ namespace KTV_MV_maker
             OpenFileDialog dlg = new OpenFileDialog();
             dlg.Title = "选择视频文件";
             dlg.Filter = "视频文件|*.mp4;*.mkv;*.avi;*.wmv;*.mov;*.flv;*.m4v|所有文件|*.*";
+            LastDir.Apply(dlg, LastDir.Video);      // 默认打开上次选视频的目录
             if (dlg.ShowDialog(this) == true)
             {
-                txtVideo.Text = dlg.FileName;
-                SuggestOutputPath();
-                txtHint.Visibility = Visibility.Collapsed;
-                txtTime.Text = "00:00 / 00:00";
+                SelectVideoFile(dlg.FileName);
             }
+        }
+
+        /// <summary>视频文件后缀（拖入时判断是否接受）</summary>
+        private static readonly string[] VideoExts = { ".mp4", ".mkv", ".avi", ".wmv", ".mov", ".flv", ".m4v", ".ts", ".mpg", ".mpeg", ".webm" };
+        /// <summary>歌词文件后缀</summary>
+        private static readonly string[] LyricExts = { ".krc", ".ksc", ".lyc", ".lrc" };
+
+        private static bool HasExt(string path, string[] exts)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string p = path.ToLowerInvariant();
+            for (int i = 0; i < exts.Length; i++)
+            {
+                if (p.EndsWith(exts[i])) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 换视频/重新加载前先停掉旧预览：libvlc 的 stop 同步等待解码线程，正在播时直接调会让界面假死，
+        /// 所以走后台线程停止（StopNonBlocking），UI 立刻可用。
+        /// </summary>
+        private void StopPreviewForVideoChange()
+        {
+            if (_vlc == null) return;
+            bool wasLoaded = _vlc.GetLength() > 0;
+            _pendingSeekMs = -1;
+            _pendingSeekStage = 0;
+            try { _vlc.StopNonBlocking(); } catch { }
+            if (_ffplayProcess != null)
+            {
+                try { if (!_ffplayProcess.HasExited) _ffplayProcess.Kill(); } catch { }
+                _ffplayProcess = null;
+            }
+            if (wasLoaded)
+            {
+                if (slider != null) slider.Value = 0;
+                txtTime.Text = "00:00 / 00:00";
+                txtStatus.Text = "已停止上一段预览，重新点「加载视频」开始播放。";
+            }
+        }
+
+        /// <summary>选定视频文件后的统一处理（浏览选择 / 拖入共用）：偏移归零、建议输出名、补歌名歌手</summary>
+        private void SelectVideoFile(string path)
+        {
+            if (!File.Exists(path)) return;
+            LastDir.Remember(LastDir.Video, path);       // 记住视频来源目录（与歌词目录分开记）
+            StopPreviewForVideoChange();   // 先停掉正在播的旧视频，避免换源时 libvlc 卡死
+            txtVideo.Text = path;
+            ApplyOffsetMs(0);            // 换歌先归零偏移：上一首微调过的偏移不能带到新视频上
+            txtOffsetHint.Text = "已换视频：歌词偏移自动归零（需要再对齐时用「标记第一句开唱」）";
+            SuggestOutputPath();
+            txtHint.Visibility = Visibility.Collapsed;
+            txtTime.Text = "00:00 / 00:00";
+            // 歌词已加载但缺歌名/歌手时，用新视频文件名补齐（如 by2-我知道.mp4 → 演唱 by2）
+            if (_lyrics != null && _lyrics.Lines.Count > 0)
+            {
+                _lyrics.FillMissingInfoFromFileName(path);
+                UpdateLyricsStatus("");
+            }
+            RefreshWmFrame();   // 换视频后水印效果预览也跟着换底图
+        }
+
+        /// <summary>拖拽进入视频区：只接受视频文件，显示复制光标</summary>
+        private void VideoZone_DragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = HasVideoDrop(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        private void VideoZone_Drop(object sender, DragEventArgs e)
+        {
+            string file = FirstDroppedFile(e.Data, VideoExts);
+            if (file == null)
+            {
+                MessageBox.Show(this, "请拖入视频文件（mp4/mkv/avi/mov/flv 等）。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            SelectVideoFile(file);
+        }
+
+        /// <summary>拖拽进入歌词列表：只接受歌词文件</summary>
+        private void LyricZone_DragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = HasLyricDrop(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        private void LyricZone_Drop(object sender, DragEventArgs e)
+        {
+            string file = FirstDroppedFile(e.Data, LyricExts);
+            if (file == null)
+            {
+                MessageBox.Show(this, "请拖入歌词文件（KRC/KSC/LYC/LRC）。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            txtKrc.Text = file;
+            LoadLyricsFromFile(file, true);   // 与「浏览…」一致：非逐字时间戳歌词先弹确认
+        }
+
+        private static bool HasVideoDrop(IDataObject data)
+        {
+            return FirstDroppedFile(data, VideoExts) != null;
+        }
+
+        private static bool HasLyricDrop(IDataObject data)
+        {
+            return FirstDroppedFile(data, LyricExts) != null;
+        }
+
+        /// <summary>取出拖入文件里第一个匹配后缀的路径（不匹配返回 null）</summary>
+        private static string FirstDroppedFile(IDataObject data, string[] exts)
+        {
+            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return null;
+            string[] files = null;
+            try { files = (string[])data.GetData(DataFormats.FileDrop); }
+            catch { return null; }
+            if (files == null) return null;
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (File.Exists(files[i]) && HasExt(files[i], exts)) return files[i];
+            }
+            return null;
         }
 
         private void BtnBrowseKrc_Click(object sender, RoutedEventArgs e)
         {
             OpenFileDialog dlg = new OpenFileDialog();
-            dlg.Title = "选择 KRC 歌词文件";
-            dlg.Filter = "KRC 歌词|*.krc;*.ksc|所有文件|*.*";
+            dlg.Title = "选择歌词文件";
+            dlg.Filter = "歌词文件 (KRC/KSC/LYC/LRC)|*.krc;*.ksc;*.lyc;*.lrc" +
+                         "|酷狗 KRC|*.krc" +
+                         "|逐字/明文歌词 (KSC/LYC/LRC)|*.ksc;*.lyc;*.lrc" +
+                         "|所有文件|*.*";
+            LastDir.Apply(dlg, LastDir.Lyric);      // 默认打开上次选歌词的目录（如 E:\Kugou\Lyric）
             if (dlg.ShowDialog(this) == true)
             {
+                LastDir.Remember(LastDir.Lyric, dlg.FileName);
                 txtKrc.Text = dlg.FileName;
+                LoadLyricsFromFile(dlg.FileName, true);   // 选完直接加载；非逐字时间戳歌词先弹确认
             }
+        }
+
+        /// <summary>「另存为」默认文件名：原视频名 + _双排歌词（不带视频时退回「双排歌词」）</summary>
+        private string DefaultSaveFileName()
+        {
+            string ext = chkSoftSub != null && chkSoftSub.IsChecked == true
+                ? ".mkv"
+                : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
+            string vid = txtVideo == null ? "" : txtVideo.Text.Trim();
+            if (vid.Length > 0 && File.Exists(vid))
+                return Path.GetFileNameWithoutExtension(vid) + "_双排歌词" + ext;
+            return "双排歌词" + ext;
         }
 
         private void BtnBrowseOut_Click(object sender, RoutedEventArgs e)
@@ -288,7 +1529,10 @@ namespace KTV_MV_maker
             SaveFileDialog dlg = new SaveFileDialog();
             dlg.Title = "选择 MV 输出文件";
             dlg.Filter = "MP4 视频|*.mp4|MKV 视频|*.mkv";
-            dlg.FileName = "我的MV.mp4";
+            // 默认名用「原视频名_双排歌词」，不再用「我的MV」
+            string vid = txtVideo == null ? "" : txtVideo.Text.Trim();
+            if (vid.Length > 0 && File.Exists(vid)) dlg.InitialDirectory = Path.GetDirectoryName(vid);
+            dlg.FileName = DefaultSaveFileName();
             if (dlg.ShowDialog(this) == true)
             {
                 txtOut.Text = dlg.FileName;
@@ -349,7 +1593,9 @@ namespace KTV_MV_maker
             if (string.IsNullOrEmpty(txtVideo.Text) || !File.Exists(txtVideo.Text)) return;
             string dir = Path.GetDirectoryName(txtVideo.Text);
             string name = Path.GetFileNameWithoutExtension(txtVideo.Text);
-            string ext = (cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4";
+            string ext = chkSoftSub != null && chkSoftSub.IsChecked == true
+                ? ".mkv"
+                : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
             txtOut.Text = Path.Combine(dir, name + "_双排歌词" + ext);
         }
 
@@ -357,41 +1603,92 @@ namespace KTV_MV_maker
 
         private void BtnLoadLyrics_Click(object sender, RoutedEventArgs e)
         {
+            string path = txtKrc == null ? "" : txtKrc.Text.Trim();
+            if (path.Length == 0)
+            {
+                MessageBox.Show(this, "请先选择歌词文件（KRC/KSC/LYC/LRC）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            LoadLyricsFromFile(path, false);
+        }
+
+        /// <summary>
+        /// 读取并加载歌词文件：明文（KRC XML / KSC / LYC / LRC）直接解析，加密 KRC 走插件解密。
+        /// 不是逐字时间戳歌词时先提示"可能影响精度，是否继续"，用户选"否"则不加载。
+        /// quiet=true 时不弹"加载成功"（选择文件后自动加载用）。
+        /// </summary>
+        private bool LoadLyricsFromFile(string path, bool quiet)
+        {
             try
             {
-                if (string.IsNullOrEmpty(txtKrc.Text))
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 {
-                    MessageBox.Show(this, "请先选择 KRC 歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                    return;
+                    MessageBox.Show(this, "歌词文件不存在：" + path, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                    return false;
                 }
-                if (!File.Exists(txtKrc.Text))
-                {
-                    MessageBox.Show(this, "KRC 歌词文件不存在：" + txtKrc.Text, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
+                LastDir.Remember(LastDir.Lyric, path);   // 拖进来的也记住，下次浏览从这个目录开始
 
                 // 1. 插件在 → 插件解密；插件不在 → 明文则直接加载，加密则提示需要插件
-                string plain = KrcDecoderLoader.LoadPlainText(txtKrc.Text);
+                string plain = KrcDecoderLoader.LoadPlainText(path);
                 // 2. 解析
-                _lyrics = KrcParser.Parse(plain);
+                KrcLyrics parsed = KrcParser.Parse(plain);
+                // 3. 非逐字时间戳歌词：只有整句时间，逐字对位精度会下降，先确认是否继续
+                bool wordTimed = KrcParser.PlainHasWordTimestamps(plain) || KrcParser.HasWordTimestamps(parsed);
+                if (!wordTimed)
+                {
+                    MessageBoxResult r = MessageBox.Show(this,
+                        "该歌词文件不是逐字时间戳歌词（只有整句时间，没有每个字的起止时间）。\n" +
+                        "用它生成卡拉OK字幕时，逐字对位精度会下降（近似整句一起变色）。\n\n" +
+                        "是否继续加载？",
+                        "非逐字时间戳歌词", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                    if (r != MessageBoxResult.Yes)
+                    {
+                        txtStatus.Text = "已取消加载：该文件不是逐字时间戳歌词。";
+                        return false;
+                    }
+                }
+
+                _lyrics = parsed;
+                // 4. 歌名/歌手缺失时用视频文件名补齐（如 by2-我知道.mp4 → 歌名 我知道、演唱 by2）
+                _lyrics.FillMissingInfoFromFileName(txtVideo.Text);
                 RefreshLyricList();
 
                 string pluginInfo = KrcDecoderLoader.LoadedDllPath;
                 if (string.IsNullOrEmpty(pluginInfo)) pluginInfo = "未使用插件（明文加载）";
-                txtStatus.Text = string.Format("歌曲：《{0}》 歌手：{1}　|　歌词 {2} 句 / {3} 字　|　插件：{4}",
-                    string.IsNullOrEmpty(_lyrics.SongName) ? "未知" : _lyrics.SongName,
-                    string.IsNullOrEmpty(_lyrics.Artist) ? "未知" : _lyrics.Artist,
-                    _lyrics.Lines.Count, _lyrics.WordCount,
-                    pluginInfo);
+                UpdateLyricsStatus("　|　插件：" + pluginInfo + (wordTimed ? "" : "　|　非逐字（整句时间）"));
 
-                MessageBox.Show(this, string.Format("歌词加载成功：{0} 句，{1} 字。\n现在可以播放视频预览歌词效果。",
-                    _lyrics.Lines.Count, _lyrics.WordCount),
-                    "加载成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!quiet)
+                {
+                    MessageBox.Show(this, string.Format("歌词加载成功：{0} 句，{1} 字。\n现在可以播放视频预览歌词效果。",
+                        _lyrics.Lines.Count, _lyrics.WordCount),
+                        "加载成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                return true;
             }
             catch (Exception ex)
             {
                 MessageBox.Show(this, "歌词加载失败：" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
             }
+        }
+
+        /// <summary>状态栏：歌曲 / 歌手 / 句数 / 字数（tail 为附加说明）</summary>
+        private void UpdateLyricsStatus(string tail)
+        {
+            if (txtStatus == null) return;
+            if (txtLyricEmpty != null)
+                txtLyricEmpty.Visibility = (_lyrics == null || _lyrics.Lines.Count == 0)
+                    ? Visibility.Visible : Visibility.Collapsed;
+            if (_lyrics == null)
+            {
+                txtStatus.Text = "未加载歌词";
+                return;
+            }
+            txtStatus.Text = string.Format("歌曲：《{0}》 歌手：{1}　|　歌词 {2} 句 / {3} 字{4}",
+                string.IsNullOrEmpty(_lyrics.SongName) ? "未知" : _lyrics.SongName,
+                string.IsNullOrEmpty(_lyrics.Artist) ? "未知" : _lyrics.Artist,
+                _lyrics.Lines.Count, _lyrics.WordCount,
+                tail == null ? "" : tail);
         }
 
         /// <summary>查看 KRC 解密后的原始明文（不要求先点「加载歌词」，只要 KRC 路径有效即可）</summary>
@@ -400,7 +1697,7 @@ namespace KTV_MV_maker
             string path = txtKrc == null ? "" : txtKrc.Text.Trim();
             if (path.Length == 0 || !File.Exists(path))
             {
-                MessageBox.Show(this, "请先在「KRC歌词」处选择存在的 .krc 文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "请先在「歌词文件」处选择存在的歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             try
@@ -421,17 +1718,14 @@ namespace KTV_MV_maker
         {
             if (_lyrics == null || _lyrics.Lines.Count == 0)
             {
-                MessageBox.Show(this, "请先加载 KRC 歌词，再进行编辑。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "请先加载歌词文件，再进行编辑。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             LyricEditorWindow win = new LyricEditorWindow(_lyrics);
             win.Owner = this;
             if (win.ShowDialog() == true)
             {
-                txtStatus.Text = string.Format("歌曲：《{0}》 歌手：{1}　|　歌词 {2} 句 / {3} 字　|　（已手动编辑）",
-                    string.IsNullOrEmpty(_lyrics.SongName) ? "未知" : _lyrics.SongName,
-                    string.IsNullOrEmpty(_lyrics.Artist) ? "未知" : _lyrics.Artist,
-                    _lyrics.Lines.Count, _lyrics.WordCount);
+                UpdateLyricsStatus("　|　（已手动编辑）");
                 RefreshLyricList();
                 MessageBox.Show(this, "歌词已更新，共 " + _lyrics.Lines.Count + " 行。\n重新点「播放」可预览新标记，或直接「开始合成」按新标记生成字幕。",
                     "已应用", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -530,44 +1824,29 @@ namespace KTV_MV_maker
             {
                 // 已加载歌词时生成与合成一致的 ASS 字幕，经 libvlc add_slave 渲染在视频画面内
                 // （HwndHost 视频窗口会遮挡 WPF 叠加层，歌词必须走 libvlc 内部的 ASS 渲染）
-                string ass = null;
-                string assKey = "";
-                if (_lyrics != null && _lyrics.Lines.Count > 0)
-                {
-                    try
-                    {
-                        int w, h;
-                        double dur;
-                        if (ProbeVideoCached(txtVideo.Text, out w, out h, out dur))
-                        {
-                            Directory.CreateDirectory(_exporter.TempDir);
-                            string assPath = Path.Combine(_exporter.TempDir, "subtitle.ass");
-                            ExportOptions opt = new ExportOptions();
-                            opt.ShowNextLine = chkDual.IsChecked == true;
-                            string assText = AssBuilder.Build(_lyrics, w, h, opt.ShowNextLine,
-                                (int)sldFont.Value, ToAssColor(_textColor), ToAssColor(_karaokeColor),
-                                ReadOffsetMs(), AssBuilder.DefaultFontName, ReadEffect(),
-                                chkCountdown.IsChecked == true, ReadCountdownChar(), ToAssColor(_countdownColor),
-                                ToAssColor(_titleColor));
-                            File.WriteAllText(assPath, assText, new UTF8Encoding(false));
-                            ass = assPath;
-                            // 字幕内容没变时重复点"加载视频"只从头重播，不重建播放器（避免卡死）
-                            assKey = assText.Length + "|" + assText.GetHashCode();
-                        }
-                    }
-                    catch { }
-                }
+                string assKey;
+                string ass = BuildPreviewAss(out assKey);   // 字幕内容没变时，重复点"加载视频"只从头重播，不重建播放器（避免卡死）
 
+                _pendingSeekMs = -1;
                 _vlc.HostHandle = vlcHost.Handle;
-                _vlc.Play(txtVideo.Text, ass, assKey);
                 txtHint.Visibility = Visibility.Collapsed;
-                txtStatus.Text = "内嵌预览中（LibVLC 全格式解码，双排卡拉OK字幕渲染在视频画面内）。";
+                txtStatus.Text = "正在加载预览…";
+                _vlc.Play(txtVideo.Text, ass, assKey);
             }
             finally
             {
                 _playBusy = false;
                 btnPlay.IsEnabled = true;
             }
+        }
+
+        /// <summary>播放器（新）真正开播后的状态提示（重建是异步的，旧播放器释放完才建新的）</summary>
+        private void Vlc_Started()
+        {
+            txtHint.Visibility = Visibility.Collapsed;
+            txtStatus.Text = "内嵌预览中（LibVLC 全格式解码，双排卡拉OK字幕渲染在视频画面内）。";
+            // 重建后视频窗口重新挂到宿主上，重新布局一次确保尺寸和预览框一致
+            vlcHost.InvalidateVisual();
         }
 
         /// <summary>探测视频分辨率/时长；同一路径只调用一次 ffprobe（避免反复起进程卡住界面）</summary>
@@ -586,9 +1865,111 @@ namespace KTV_MV_maker
             return true;
         }
 
+        /// <summary>
+        /// 按当前界面参数生成预览用 ASS 字幕，返回文件路径与内容标识（无歌词/探测失败返回 null）。
+        /// 每次写新文件名（preview_序号.ass），避免覆盖 libvlc 可能仍在读取的旧字幕文件。
+        /// </summary>
+        private string BuildPreviewAss(out string assKey)
+        {
+            assKey = "";
+            if (_lyrics == null || _lyrics.Lines.Count == 0) return null;
+            try
+            {
+                int w, h;
+                double dur;
+                if (!ProbeVideoCached(txtVideo.Text, out w, out h, out dur)) return null;
+                Directory.CreateDirectory(_exporter.TempDir);
+                _assSeq++;
+                string assPath = Path.Combine(_exporter.TempDir, "preview_" + _assSeq + ".ass");
+                string assText = BuildAssText(w, h);
+                File.WriteAllText(assPath, assText, new UTF8Encoding(false));
+                if (_lastPreviewAssPath != null && _lastPreviewAssPath != assPath)
+                {
+                    try { File.Delete(_lastPreviewAssPath); } catch { }   // 旧字幕已不被读取时顺手删掉
+                }
+                _lastPreviewAssPath = assPath;
+                assKey = assText.Length + "|" + assText.GetHashCode();
+                return assPath;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>按当前界面参数生成 ASS 字幕文本（内嵌预览与 ffplay 外部预览共用，保证效果一致）</summary>
+        private string BuildAssText(int width, int height)
+        {
+            // 歌名/歌手缺失时按视频文件名补齐（先选了视频、后加载歌词的情况也能显示"演唱：xxx"）
+            if (_lyrics != null) _lyrics.FillMissingInfoFromFileName(txtVideo == null ? "" : txtVideo.Text.Trim());
+            ExportOptions opt = new ExportOptions();
+            opt.ShowNextLine = chkDual.IsChecked == true;
+            return AssBuilder.Build(_lyrics, width, height, opt.ShowNextLine,
+                (int)sldFont.Value, ToAssColor(_textColor), ToAssColor(_karaokeColor),
+                ReadOffsetMs(), CurrentFontName(), ReadEffect(),
+                chkCountdown.IsChecked == true, ReadCountdownChar(), ToAssColor(_countdownColor),
+                ToAssColor(_titleColor), chkInfo.IsChecked == true, CurrentTitleFontName(), ReadTitleFontSize(),
+                ReadAuthorText(), ReadIntroBottomRatio());
+        }
+
+        /// <summary>
+        /// 改了偏移/样式后刷新预览字幕：libvlc 不支持换字幕源，只能重启整个播放器，
+        /// 所以重启后把播放位置跳回 posMs；pauseAfterSeek=true 时到位后再暂停（不会跳回片头）。
+        /// </summary>
+        private void RefreshPreviewSubtitle(long posMs, bool pauseAfterSeek)
+        {
+            if (txtVideo == null || string.IsNullOrEmpty(txtVideo.Text)) return;
+            if (!VlcPlayer.IsAvailable()) return;
+            if (_vlc.GetLength() <= 0) return;   // 还没开始预览，下次点「加载视频」时自动带上新偏移
+            string assKey;
+            string ass = BuildPreviewAss(out assKey);
+            _pendingSeekMs = posMs < 0 ? 0 : posMs;
+            _pendingSeekPause = pauseAfterSeek;
+            _pendingSeekStage = 0;
+            _vlc.Play(txtVideo.Text, ass, assKey);
+        }
+
+        /// <summary>重启预览后把位置跳回标记处（libvlc 刚起播时 set_time 可能不生效，分两拍补一次）</summary>
+        private void ApplyPendingSeek()
+        {
+            if (_pendingSeekMs < 0) return;
+            if (_vlc.GetLength() <= 0) return;
+            if (_pendingSeekStage == 0)
+            {
+                _vlc.Seek(_pendingSeekMs);
+                _pendingSeekStage = 1;
+                return;
+            }
+            long cur = _vlc.GetTime();
+            long diff = cur - _pendingSeekMs;
+            if (diff < 0) diff = -diff;
+            if (diff > 1000 && _pendingSeekStage < 4)
+            {
+                _vlc.Seek(_pendingSeekMs);
+                _pendingSeekStage++;
+                return;
+            }
+            if (_pendingSeekPause) _vlc.SetPaused(true);
+            _pendingSeekMs = -1;
+            _pendingSeekStage = 0;
+        }
+
+        /// <summary>暂停/播放：同一个按钮在"暂停"和"继续播放"之间切换（没加载视频时提示先加载）</summary>
         private void BtnPause_Click(object sender, RoutedEventArgs e)
         {
-            _vlc.Pause();
+            if (_vlc == null || _vlc.GetLength() <= 0)
+            {
+                MessageBox.Show(this, "还没有加载视频，请先点「加载/重载」。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_vlc.IsPlaying())
+            {
+                _vlc.SetPaused(true);
+                txtStatus.Text = "已暂停（点「暂停/播放」继续）。";
+            }
+            else
+            {
+                _vlc.SetPaused(false);
+                txtStatus.Text = "继续播放。";
+            }
         }
 
         private void BtnStop_Click(object sender, RoutedEventArgs e)
@@ -641,15 +2022,9 @@ namespace KTV_MV_maker
                     {
                         Directory.CreateDirectory(_exporter.TempDir);
                         string assPath = Path.Combine(_exporter.TempDir, "subtitle.ass");
-                        ExportOptions opt = new ExportOptions();
-                        opt.ShowNextLine = chkDual.IsChecked == true;
-                        File.WriteAllText(assPath, AssBuilder.Build(_lyrics, width, height, opt.ShowNextLine,
-                            (int)sldFont.Value, ToAssColor(_textColor), ToAssColor(_karaokeColor),
-                            ReadOffsetMs(), AssBuilder.DefaultFontName, ReadEffect(),
-                            chkCountdown.IsChecked == true, ReadCountdownChar(), ToAssColor(_countdownColor),
-                            ToAssColor(_titleColor)),
-                            new UTF8Encoding(false));
-                        _exporter.EnsureFontInTempDir();   // 字体随程序携带，放到工作目录供 fontsdir 读取
+                        File.WriteAllText(assPath, BuildAssText(width, height), new UTF8Encoding(false));
+                        FontEntry fe = SelectedFontEntry();
+                        _exporter.EnsureFontInTempDir(fe == null ? "" : fe.FilePath);   // 字体放到工作目录供 fontsdir 读取
                         args = "-window_title \"KTV 预览（双排歌词）\" -vf \"subtitles=subtitle.ass:fontsdir=.\" -autoexit \"" + video + "\"";
                     }
                     else
@@ -680,6 +2055,8 @@ namespace KTV_MV_maker
         /// <summary>定时刷新：从 LibVLC 读取播放位置，驱动歌词叠加层与进度条</summary>
         private void Timer_Tick(object sender, EventArgs e)
         {
+            ApplyPendingSeek();   // 换字幕重启后把位置跳回标记处
+
             long len = _vlc.GetLength();
             if (len <= 0) return;
 
@@ -734,7 +2111,7 @@ namespace KTV_MV_maker
             }
             if (_lyrics == null || _lyrics.Lines.Count == 0)
             {
-                MessageBox.Show(this, "请先加载 KRC 歌词。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "请先加载歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             if (string.IsNullOrEmpty(txtOut.Text))
@@ -743,35 +2120,21 @@ namespace KTV_MV_maker
                 return;
             }
 
-            // 收集参数
-            ExportOptions options = new ExportOptions();
-            options.ShowNextLine = chkDual.IsChecked == true;
-            switch (cmbQuality.SelectedIndex)
-            {
-                case 0: options.Crf = 18; options.Preset = "medium"; break;
-                case 1: options.Crf = 20; options.Preset = "medium"; break;
-                case 2: options.Crf = 23; options.Preset = "faster"; break;
-                default: options.Crf = 26; options.Preset = "faster"; break;
-            }
-            // 输出容器扩展名同步（mp4 / mkv）
-            string wantExt = (cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4";
+            // 收集参数（单首导出与批量共用同一套收集逻辑）
+            ExportOptions options = BuildExportOptions();
+            // 输出容器扩展名同步：内嵌字幕固定 mkv，其余按格式下拉
+            string wantExt = options.SoftSubtitleMkv ? ".mkv" : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
             if (!txtOut.Text.EndsWith(wantExt, StringComparison.OrdinalIgnoreCase))
             {
                 txtOut.Text = Path.ChangeExtension(txtOut.Text, wantExt);
             }
-            // 视频编码器（H.264 / H.265）
-            options.VideoCodec = (cmbFormat.SelectedIndex >= 2) ? "libx265" : "libx264";
-            // 歌词自定义样式：字号 + 上下排颜色 + 整首时间偏移 + 特效 + 倒计时
-            options.FontSize = (int)sldFont.Value;
-            options.TextColor = ToAssColor(_textColor);
-            options.KaraokeColor = ToAssColor(_karaokeColor);
-            options.TitleColor = ToAssColor(_titleColor);
-            options.TimeOffsetMs = ReadOffsetMs();
-            options.FontName = AssBuilder.DefaultFontName;
-            options.Effect = ReadEffect();
-            options.Countdown = chkCountdown.IsChecked == true;
-            options.CountdownChar = ReadCountdownChar();
-            options.CountdownColor = ToAssColor(_countdownColor);
+            if (options.WatermarkEnabled && !File.Exists(options.WatermarkPath))
+            {
+                MessageBox.Show(this, "水印图片不存在：" + options.WatermarkPath + "\n请重新选择，或取消勾选「图片水印」。",
+                    "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            options.ContainerExt = wantExt;
             _exporter.FfmpegPath = txtFfmpeg.Text.Trim();
             if (!File.Exists(_exporter.FfmpegPath))
             {
@@ -783,14 +2146,14 @@ namespace KTV_MV_maker
             _exporting = true;
             btnExport.IsEnabled = false;
             progress.Value = 0;
-            txtLog.Text = "准备合成...";
+            txtStatus.Text = "准备合成...";
 
             _exporter.ProgressChanged = delegate(int percent, string message)
             {
                 Dispatcher.BeginInvoke(new Action(delegate()
                 {
                     progress.Value = percent;
-                    txtLog.Text = message;
+                    txtStatus.Text = message;
                 }));
             };
             _exporter.Completed = delegate(bool ok, string message)
@@ -818,8 +2181,27 @@ namespace KTV_MV_maker
 
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
+            if (TaskQueueService.IsRunning)
+            {
+                int running = 0, waiting = 0;
+                for (int i = 0; i < TaskQueueService.Tasks.Count; i++)
+                {
+                    if (TaskQueueService.Tasks[i].Status == "转换中") running++;
+                    else if (TaskQueueService.Tasks[i].Status == "等待中") waiting++;
+                }
+                string msg = "任务队列还在后台合成：进行中 " + running + " 个、等待 " + waiting + " 个。\n关闭程序会中断这些任务（未完成的输出文件需要重跑）。\n\n仍要关闭？";
+                if (MessageBox.Show(this, msg, "任务队列正在运行", MessageBoxButton.OKCancel, MessageBoxImage.Warning)
+                    != MessageBoxResult.OK)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+
+            TaskQueueService.Changed -= QueueChanged;
             _timer.Stop();
             try { _vlc.Dispose(); } catch { }
+            CleanupPreviewAss();
             if (_ffplayProcess != null && !_ffplayProcess.HasExited)
             {
                 try { _ffplayProcess.Kill(); } catch { }
@@ -828,3 +2210,6 @@ namespace KTV_MV_maker
         }
     }
 }
+
+
+

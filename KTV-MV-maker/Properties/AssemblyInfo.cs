@@ -7,8 +7,8 @@ using System.Windows;
 // 有关程序集的常规信息通过下列属性集
 // 控制。更改这些属性值可修改
 // 与程序集关联的信息。
-[assembly: AssemblyTitle("KTV-MV-maker")]
-[assembly: AssemblyDescription("")]
+[assembly: AssemblyTitle("KTV-MV-maker 1.2")]
+[assembly: AssemblyDescription("KTV 双排卡拉OK字幕 MV 制作工具 1.2（批量/内嵌字幕/分辨率预设/水印）")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("")]
 [assembly: AssemblyProduct("KTV-MV-maker")]
@@ -51,5 +51,5 @@ using System.Windows;
 // 可以指定所有这些值，也可以使用“内部版本号”和“修订号”的默认值，
 // 方法是按如下所示使用“*”:
 // [assembly: AssemblyVersion("1.0.*")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]

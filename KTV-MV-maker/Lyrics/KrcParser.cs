@@ -117,8 +117,12 @@ namespace KTV_MV_maker
                 "二胡：", "二胡编写：", "笛子：", "笛子编写：", "鼓：", "鼓编写：", "小提琴：", "小提琴编写：",
                 "大提琴：", "大提琴编写：", "琵琶：", "琵琶编写：", "萨克斯：", "萨克斯编写：", "键盘：", "键盘编写：",
                 "作词：", "作曲：", "编曲人：", "人声：", "人声录音：", "发行：", "特别鸣谢：",
+                "演唱：", "演唱者：", "歌手：", "原唱：",
                 "词曲提供：", "营销推广：", "推广：", "宣发：", "版权：", "版权管理：", "音乐发行：",
-                "总策划：", "策划：", "封面设计：", "视觉：", "后期：", "母带工作室：", "发行公司："
+                "总策划：", "策划：", "封面设计：", "视觉：", "后期：", "母带工作室：", "发行公司：",
+                // 制作团队这类信息行经常出现在歌词末尾（不在头部块里），靠下面的 CreditLabels 单独识别
+                "出品发行：", "出品方：", "混音师：", "混音助理：", "录音师：", "制作公司：", "唱片公司：",
+                "发行方：", "总监制：", "总制作人：", "音乐总监：", "制作统筹：", "艺人统筹："
             };
 
             bool inHeader = true;
@@ -126,12 +130,14 @@ namespace KTV_MV_maker
             foreach (LyricLine line in lyrics.Lines)
             {
                 string t = line.FullText.Trim();
-                bool candidate = t.Length == 0 || IsMetaText(t, songFull, songBase, artists, prefixes);
+                // 制作人/混音师/出品发行…这类"标签：内容"的行，无论出现在开头还是结尾都不算正文
+                bool credit = HasCreditLabel(t);
+                bool candidate = t.Length == 0 || credit || IsMetaText(t, songFull, songBase, artists, prefixes);
                 // 元数据为空（ar/ti 都是空）时，首行"某某 - 某某"按标题行处理
                 if (inHeader && !candidate && !firstNonEmpty)
                     candidate = LooksLikeTitleLine(t, songBase, artists);
                 if (t.Length > 0) firstNonEmpty = true;
-                if (inHeader && candidate)
+                if (credit || (inHeader && candidate))
                 {
                     line.IsMeta = true;
                 }
@@ -141,6 +147,46 @@ namespace KTV_MV_maker
                     inHeader = false;   // 头部块结束，后面的行一律按正文处理
                 }
             }
+        }
+
+        /// <summary>
+        /// 制作信息行常见的标签（冒号前的部分）。命中即视为"标题/信息行"，
+        /// 不受"只在开头头部块识别"的限制——这类行常常排在歌词最后。
+        /// </summary>
+        private static readonly string[] CreditLabels = new string[]
+        {
+            "出品发行", "出品人", "出品方", "出品", "发行", "发行方", "发行公司", "音乐发行",
+            "混音师", "混音助理", "混音室", "混音", "母带", "母带处理", "母带工作室",
+            "录音师", "录音室", "录音", "人声", "人声录音",
+            "统筹", "制作统筹", "艺人统筹", "制作人", "总制作人", "制作公司", "制作",
+            "监制", "总监制", "音乐总监",
+            "作词", "作曲", "编曲", "编曲人", "词", "曲", "词曲提供",
+            "和声", "和声编写", "演唱", "演唱者", "歌手", "原唱",
+            "企划", "策划", "总策划", "营销推广", "推广", "宣发",
+            "版权", "版权管理", "封面设计", "视觉", "后期", "文案", "特别鸣谢",
+            "吉他", "贝斯", "钢琴", "键盘", "鼓", "小提琴", "大提琴", "二胡", "笛子", "琵琶", "古筝", "萨克斯",
+            "OP", "SP"
+        };
+
+        /// <summary>判断一行是不是"标签：内容"形式的制作信息行（标签必须在句首且整段等于某个已知标签）</summary>
+        private static bool HasCreditLabel(string t)
+        {
+            if (string.IsNullOrEmpty(t)) return false;
+            int colon = -1;
+            int max = Math.Min(t.Length, 12);
+            for (int i = 0; i < max; i++)
+            {
+                char c = t[i];
+                if (c == '：' || c == ':') { colon = i; break; }
+            }
+            if (colon <= 0) return false;
+            string label = t.Substring(0, colon).Trim().Trim('*', ' ', '\u3000');
+            if (label.Length == 0) return false;
+            foreach (string c in CreditLabels)
+            {
+                if (string.Equals(label, c, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -380,6 +426,44 @@ namespace KTV_MV_maker
                 sb.Append(c);
             }
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// 明文里是否带"逐字"时间戳：
+        ///  KRC XML → &lt;l t="..."&gt; 逐字节点；
+        ///  KSC/LYC 逐字格式 → &lt;起始偏移,时长,标记&gt;字。
+        /// 普通 LRC 只有整句时间标签，返回 false（逐字对位精度会下降，加载前要提示）。
+        /// </summary>
+        public static bool PlainHasWordTimestamps(string plainText)
+        {
+            if (string.IsNullOrEmpty(plainText)) return false;
+            string t = plainText.TrimStart('\uFEFF', ' ', '\r', '\n', '\t');
+            if (t.StartsWith("<krc", StringComparison.OrdinalIgnoreCase))
+                return Regex.IsMatch(t, "<l\\s[^>]*\\bt\\s*=");
+            return Regex.IsMatch(t, @"<\s*\d+\s*,\s*\d+");
+        }
+
+        /// <summary>
+        /// 从已解析的歌词判断是否逐字：半数以上的正文句子，每个字都有自己的（递增）起始时间。
+        /// 纯 LRC 每句只有一个"字"，返回 false。
+        /// </summary>
+        public static bool HasWordTimestamps(KrcLyrics lyrics)
+        {
+            if (lyrics == null || lyrics.Lines == null) return false;
+            int total = 0, timed = 0;
+            foreach (LyricLine l in lyrics.Lines)
+            {
+                if (l.IsMeta || l.Words == null || l.Words.Count == 0) continue;
+                total++;
+                if (l.Words.Count < 2) continue;
+                bool perChar = true;
+                for (int i = 1; i < l.Words.Count; i++)
+                {
+                    if (l.Words[i].Start <= l.Words[i - 1].Start) { perChar = false; break; }
+                }
+                if (perChar) timed++;
+            }
+            return total > 0 && timed * 2 >= total;
         }
 
         /// <summary>解析旧版 KSC 增强格式：LRC 头 + [句开始,句时长]<字偏移,字长,0>字...</summary>

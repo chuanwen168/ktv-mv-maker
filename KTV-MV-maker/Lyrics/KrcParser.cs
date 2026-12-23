@@ -37,10 +37,10 @@ namespace KTV_MV_maker
             if (root == null) throw new ArgumentException("KRC XML 缺少 <krc> 根节点");
 
             XmlNode songname = root.SelectSingleNode("songname");
-            if (songname != null) lyrics.SongName = songname.InnerText;
+            if (songname != null) lyrics.SongName = CleanTagValue(songname.InnerText);
 
             XmlNode artist = root.SelectSingleNode("artist");
-            if (artist != null) lyrics.Artist = artist.InnerText;
+            if (artist != null) lyrics.Artist = CleanTagValue(artist.InnerText);
 
             XmlNode timeline = root.SelectSingleNode("timeline");
             if (timeline == null) throw new ArgumentException("KRC XML 缺少 <timeline> 节点");
@@ -133,6 +133,11 @@ namespace KTV_MV_maker
                 // 制作人/混音师/出品发行…这类"标签：内容"的行，无论出现在开头还是结尾都不算正文
                 bool credit = HasCreditLabel(t);
                 bool candidate = t.Length == 0 || credit || IsMetaText(t, songFull, songBase, artists, prefixes);
+                // 开头 5 秒内的「标签：内容」「A - B」「整行括号」一律算标题行：
+                // 标签不在白名单里（男声 / 合声 / 录音棚 / 母带后期混音师 / OP、SP …）也能识别，
+                // 不会把整行署名当成歌词唱出来
+                if (!candidate && inHeader && line.Start <= LooseHeadMs && LooksLikeHeadMeta(t))
+                    candidate = true;
                 // 元数据为空（ar/ti 都是空）时，首行"某某 - 某某"按标题行处理
                 if (inHeader && !candidate && !firstNonEmpty)
                     candidate = LooksLikeTitleLine(t, songBase, artists);
@@ -158,15 +163,88 @@ namespace KTV_MV_maker
             "出品发行", "出品人", "出品方", "出品", "发行", "发行方", "发行公司", "音乐发行",
             "混音师", "混音助理", "混音室", "混音", "母带", "母带处理", "母带工作室",
             "录音师", "录音室", "录音", "人声", "人声录音",
-            "统筹", "制作统筹", "艺人统筹", "制作人", "总制作人", "制作公司", "制作",
+            "统筹", "制作统筹", "艺人统筹", "制作人", "总制作人", "制作公司", "制作", "音乐制作",
             "监制", "总监制", "音乐总监",
             "作词", "作曲", "编曲", "编曲人", "词", "曲", "词曲提供",
             "和声", "和声编写", "演唱", "演唱者", "歌手", "原唱",
             "企划", "策划", "总策划", "营销推广", "推广", "宣发",
             "版权", "版权管理", "封面设计", "视觉", "后期", "文案", "特别鸣谢",
             "吉他", "贝斯", "钢琴", "键盘", "鼓", "小提琴", "大提琴", "二胡", "笛子", "琵琶", "古筝", "萨克斯",
-            "OP", "SP"
+            "OP", "SP",
+            // 常见变体：同一类署名在不同唱片公司写法不一样（合声/和声、录音棚/录音室…）
+            "男声", "女声", "合声", "合声编写", "和音", "和音编写", "配唱", "配唱制作人",
+            "录音棚", "录音棚助理", "录音工程", "混音工程", "母带后期", "母带后期混音师",
+            "后期混音", "混音后期", "制作助理", "助理制作人", "发行统筹", "宣传", "宣传统筹",
+            "出品监制", "封面", "摄影", "MV导演", "导演", "词曲", "曲词"
         };
+
+        /// <summary>开头多少毫秒内的行按"标题/信息行"宽松识别（不在标签白名单里也算）</summary>
+        private const int LooseHeadMs = 5000;
+
+        /// <summary>
+        /// 开头 5 秒内的信息行宽松判定：满足任意一条即算标题行
+        ///  1) "标签：内容"——冒号两侧都有内容，标签不超过 10 字且不含句读（"他说：我不爱你"这类不算）；
+        ///  2) "A - B"——破折号（-/－/—/–/~/～）两侧各有至少 2 个字，且不带句读；
+        ///  3) 整行被括号包住（"（未经授权不得翻唱或使用）"）：上一行署名说明的续行。
+        /// </summary>
+        private static bool LooksLikeHeadMeta(string t)
+        {
+            if (string.IsNullOrEmpty(t)) return false;
+            string s = t.Trim();
+            if (s.Length == 0) return false;
+
+            // 1) 标签：内容
+            int colon = -1;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '：' || c == ':') { colon = i; break; }
+                if (HasSentenceMark(c)) return false;      // 冒号前出现句读 → 是正文句子
+            }
+            if (colon > 0 && colon < s.Length - 1 && colon <= 10 && s.Substring(colon + 1).Trim().Length > 0)
+                return true;
+
+            // 2) A - B 标题行
+            for (int i = 1; i < s.Length - 1; i++)
+            {
+                char c = s[i];
+                if (c != '-' && c != '－' && c != '—' && c != '–' && c != '~' && c != '～') continue;
+                string left = s.Substring(0, i).Trim();
+                string right = s.Substring(i + 1).Trim();
+                if (left.Length >= 2 && right.Length >= 2 && !ContainsSentenceMark(left) && !ContainsSentenceMark(right))
+                    return true;
+            }
+
+            // 3) 整行括号
+            return IsBracketOnly(s);
+        }
+
+        /// <summary>整行就是一个括号组（允许前后有空白）</summary>
+        private static bool IsBracketOnly(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length < 2) return false;
+            char[] opens = new char[] { '(', '（', '[', '【', '{', '《' };
+            char[] closes = new char[] { ')', '）', ']', '】', '}', '》' };
+            for (int i = 0; i < opens.Length; i++)
+            {
+                if (s[0] == opens[i] && s[s.Length - 1] == closes[i]) return true;
+            }
+            return false;
+        }
+
+        /// <summary>是否句读符号（用于区分"标签：内容"与正文句子）</summary>
+        private static bool HasSentenceMark(char c)
+        {
+            return "，。！？；、,.!?;".IndexOf(c) >= 0;
+        }
+
+        /// <summary>文本里是否含句读符号</summary>
+        private static bool ContainsSentenceMark(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            foreach (char c in s) if (HasSentenceMark(c)) return true;
+            return false;
+        }
 
         /// <summary>判断一行是不是"标签：内容"形式的制作信息行（标签必须在句首且整段等于某个已知标签）</summary>
         private static bool HasCreditLabel(string t)
@@ -185,6 +263,26 @@ namespace KTV_MV_maker
             foreach (string c in CreditLabels)
             {
                 if (string.Equals(label, c, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            // 多个标签并列（"OP、SP："、"作词/作曲："）：拆开后逐段比对，全部命中才算
+            string[] parts = label.Split(new char[] { '、', '/', '／', '&', '＆', '，', ',' });
+            if (parts.Length > 1)
+            {
+                bool all = true;
+                int hit = 0;
+                foreach (string raw in parts)
+                {
+                    string p = raw.Trim();
+                    if (p.Length == 0) continue;
+                    bool ok = false;
+                    foreach (string c in CreditLabels)
+                    {
+                        if (string.Equals(p, c, StringComparison.OrdinalIgnoreCase)) { ok = true; break; }
+                    }
+                    if (ok) hit++;
+                    else { all = false; break; }
+                }
+                if (all && hit > 1) return true;
             }
             return false;
         }
@@ -399,6 +497,32 @@ namespace KTV_MV_maker
             return s.Trim();
         }
 
+        /// <summary>
+        /// 清理 ti / ar 标签值首尾的占位垃圾字符：KRC 转码时常用 ? 顶替无法表示的字符，
+        /// 会出现 "[ti:?燕无歇]""[ar:蒋雪儿?]" 这种值。
+        /// 只清首尾，正文里的 ? 不动；全角问号只在开头当垃圾处理，
+        /// 避免把"爱我你怕了吗？"这类正常标题的结尾问号删掉。
+        /// </summary>
+        public static string CleanTagValue(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Trim().Trim('\uFEFF', '\u3000', '\t', ' ');
+            int start = 0;
+            while (start < s.Length && IsTagJunk(s[start], true)) start++;
+            int end = s.Length - 1;
+            while (end >= start && IsTagJunk(s[end], false)) end--;
+            if (end < start) return "";
+            return s.Substring(start, end - start + 1).Trim();
+        }
+
+        /// <summary>标签首尾的垃圾字符（问号占位、替换符、方框、空白）</summary>
+        private static bool IsTagJunk(char c, bool leading)
+        {
+            if (char.IsWhiteSpace(c)) return true;
+            if (c == '?' || c == '\uFFFD' || c == '□' || c == '\u25A1' || c == '\0') return true;
+            return c == '？' && leading;
+        }
+
         /// <summary>歌手字段拆分（音阙诗听/赵方婧 → 两个名字），并规范化</summary>
         private static List<string> ArtistTokens(string artist)
         {
@@ -492,8 +616,8 @@ namespace KTV_MV_maker
                     string value = headMatch.Groups[2].Value;
                     switch (tag)
                     {
-                        case "ti": lyrics.SongName = value; break;
-                        case "ar": lyrics.Artist = value; break;
+                        case "ti": lyrics.SongName = CleanTagValue(value); break;
+                        case "ar": lyrics.Artist = CleanTagValue(value); break;
                         case "offset":
                             int.TryParse(value, out offset);
                             lyrics.GlobalOffset = offset;

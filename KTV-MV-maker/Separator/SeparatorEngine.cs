@@ -242,6 +242,9 @@ namespace KTV_MV_maker
                 psi.WorkingDirectory = SeparatorEngine.EngineDir;
                 // 引擎内部要调 ffmpeg 解码/编码：把程序目录加进 PATH（便携版自带 ffmpeg.exe）
                 psi.EnvironmentVariables["PATH"] = AppPaths.BaseDir + ";" + Environment.GetEnvironmentVariable("PATH");
+                // 引擎是 Python 打包的：不固定成 UTF-8 时，中文文件名经管道会变成乱码（.NET 按 UTF-8 读）
+                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+                psi.EnvironmentVariables["PYTHONUTF8"] = "1";
 
                 _proc = Process.Start(psi);
                 ChildProc.Add(_proc);       // 登记后队列「强行停止」能直接结束分离进程
@@ -293,6 +296,13 @@ namespace KTV_MV_maker
                 ChildProc.Remove(_proc);
                 res.Seconds = sw.Elapsed.TotalSeconds;
 
+                // 引擎回传的路径万一读成乱码（中文文件名 + 控制台编码），按输出目录里的实际文件兜底
+                if (code == 0)
+                {
+                    res.Instrumental = ResolveOutput(res.Instrumental, "_Instrumental.wav");
+                    res.Vocals = ResolveOutput(res.Vocals, "_Vocals.wav");
+                }
+
                 if (_cancel) res.Canceled = true;
                 else if (code != 0) res.Error = string.IsNullOrEmpty(errBuf.Trim()) ? ("引擎退出码 " + code) : errBuf.Trim();
                 else if (string.IsNullOrEmpty(res.Instrumental) && string.IsNullOrEmpty(res.Vocals))
@@ -323,6 +333,28 @@ namespace KTV_MV_maker
                 else res.Error = ex.Message;
             }
             return res;
+        }
+
+        /// <summary>
+        /// 把引擎回传的路径落到磁盘上的真实文件：回传为空或读成乱码时，
+        /// 按「输出目录 + 源文件名 + 后缀」以及目录里的实际文件名兜底。
+        /// </summary>
+        private string ResolveOutput(string reported, string suffix)
+        {
+            if (!string.IsNullOrEmpty(reported) && File.Exists(reported)) return reported;
+            try
+            {
+                string candidate = Path.Combine(_outDir, Path.GetFileNameWithoutExtension(_input) + suffix);
+                if (File.Exists(candidate)) return candidate;
+                string[] files = Directory.GetFiles(_outDir, "*" + suffix);
+                if (files.Length > 0)
+                {
+                    Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                    return files[0];
+                }
+            }
+            catch { }
+            return "";
         }
 
         private static string Quote(string s) { return "\"" + s + "\""; }

@@ -385,6 +385,10 @@ namespace KTV_MV_maker
             o.WatermarkPath = s.WatermarkPath;
             o.WatermarkPosition = s.WatermarkPosition;
             o.WatermarkWidthPercent = s.WatermarkWidthPercent;
+            o.WatermarkHeightPercent = s.WatermarkHeightPercent;
+            o.WatermarkFreePosition = s.WatermarkFreePosition;
+            o.WatermarkXPercent = s.WatermarkXPercent;
+            o.WatermarkYPercent = s.WatermarkYPercent;
             o.WatermarkOpacity = s.WatermarkOpacity;
             return o;
         }

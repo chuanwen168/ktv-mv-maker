@@ -8,7 +8,18 @@ using System.Windows.Threading;
 
 namespace KTV_MV_maker
 {
-    /// <summary>任务队列里的一条 MV 合成任务：视频 + 歌词（含当前编辑结果）+ 输出 + 参数快照</summary>
+    /// <summary>队列任务类型。三类队列互斥：同一时刻只允许一类在跑</summary>
+    public enum TaskKind
+    {
+        /// <summary>只烧双排歌词（字幕队列）</summary>
+        Subtitle = 0,
+        /// <summary>一键制作：分离伴奏 → 伴奏转 AAC → 烧双排歌词 → 双音轨</summary>
+        OneClick = 1,
+        /// <summary>伴奏分离：分离伴奏 → 伴奏转 AAC → 与源视频合成双音轨</summary>
+        Separation = 2
+    }
+
+    /// <summary>任务队列里的一条任务：视频 + 歌词（含当前编辑结果）+ 输出 + 参数快照</summary>
     public class MvTask : INotifyPropertyChanged
     {
         public int Id;
@@ -17,22 +28,34 @@ namespace KTV_MV_maker
         public string OutPath;
         /// <summary>加入队列时点上的参数快照（偏移、字号、颜色、水印、分辨率…都在这里面）</summary>
         public ExportOptions Options;
-        /// <summary>加入队列时的歌词对象（保留“编辑歌词”里删行/改标题的结果）</summary>
+        /// <summary>加入队列时的歌词对象（保留“编辑歌词”里删行/改标题的结果）；伴奏分离任务为 null</summary>
         public KrcLyrics Lyrics;
         /// <summary>被某个工作线程领走（用普通字段，避免后台线程改属性触发绑定异常）</summary>
         public bool Claimed;
 
-        /// <summary>true = 一键制作（分离伴奏 → 转 AAC → 烧双排歌词 → 双音轨）；false = 只烧双排歌词</summary>
-        public bool DualAudio;
-        /// <summary>一键制作用的分离模型文件名</summary>
+        /// <summary>任务类型：字幕 / 一键制作 / 伴奏分离</summary>
+        public TaskKind Kind;
+        /// <summary>分离模型文件名（一键制作、伴奏分离用）</summary>
         public string SepModel = "";
-        /// <summary>一键制作里伴奏音轨的 AAC 码率（kbps）</summary>
+        /// <summary>伴奏音轨的 AAC 码率（kbps）</summary>
         public int AacBitrate = 128;
-        public bool SepDenoise;                 // 一键制作：分离前是否去噪
-        public bool UseVocalsAsInst;            // 一键制作：音轨2 改用模型的人声文件（伴奏/人声写反时）
+        public bool SepDenoise;                 // 分离前是否去噪
+        public bool UseVocalsAsInst;            // 音轨2 改用模型的人声文件（伴奏/人声写反时）
+        /// <summary>伴奏分离任务：是否合成双音轨视频（false = 只分离出伴奏/人声 wav）</summary>
+        public bool SepMux;
+        /// <summary>伴奏分离任务：是否单独把伴奏转成 AAC（false = 封装时直接编码伴奏音轨）</summary>
+        public bool SepAac;
 
         /// <summary>任务类型文字（列表里显示）</summary>
-        public string KindText { get { return DualAudio ? "一键制作·双音轨" : "双排歌词"; } }
+        public string KindText
+        {
+            get
+            {
+                if (Kind == TaskKind.OneClick) return "一键制作·双音轨";
+                if (Kind == TaskKind.Separation) return SepMux ? "伴奏分离·双音轨" : "伴奏分离";
+                return "双排字幕";
+            }
+        }
 
         private string _status = "等待中";
         private int _progress;
@@ -70,8 +93,9 @@ namespace KTV_MV_maker
     }
 
     /// <summary>
-    /// 全局任务队列（进程内单例）：主界面「加入队列」往里塞任务，队列窗口点「开始执行」后
-    /// 按 1–2 个并发在后台跑，主界面继续用来编辑下一首。
+    /// 全局任务队列（进程内单例）：主界面 / 伴奏分离窗口「加入队列」往里塞任务，
+    /// 队列窗口点「开始执行」后按 1–3 个并发在后台跑，主界面继续用来编辑下一首。
+    /// 三类队列（字幕 / 一键制作 / 伴奏分离）共用这一套执行器，但同一时刻只允许一类在跑。
     /// </summary>
     public static class TaskQueueService
     {
@@ -85,8 +109,8 @@ namespace KTV_MV_maker
         private static readonly object _gate = new object();
         private static Dispatcher _ui;
         private static int _concurrency = 2;
-        /// <summary>当前在跑的是哪一类：false=字幕队列，true=一键制作队列（两类互斥）</summary>
-        private static bool _runningDual;
+        /// <summary>当前在跑的是哪一类队列（只有 _running 为 true 时有意义）</summary>
+        private static TaskKind _runningKind = TaskKind.Subtitle;
 
         /// <summary>队列内容或运行状态变化（主界面刷新“任务队列 N”、窗口刷新按钮）</summary>
         public static event EventHandler Changed;
@@ -94,14 +118,22 @@ namespace KTV_MV_maker
         public static bool IsRunning { get { return _running; } }
         public static int Concurrency { get { return _concurrency; } }
 
-        /// <summary>正在跑的是不是「一键制作」这一类</summary>
-        public static bool RunningDual { get { return _runningDual; } }
+        /// <summary>正在跑的是哪一类队列</summary>
+        public static TaskKind RunningKind { get { return _runningKind; } }
 
-        /// <summary>本类队列是否在跑（dualAudio=true 查一键制作队列）</summary>
-        public static bool IsRunningFor(bool dualAudio) { return _running && _runningDual == dualAudio; }
+        /// <summary>本类队列是否在跑</summary>
+        public static bool IsRunningFor(TaskKind kind) { return _running && _runningKind == kind; }
 
-        /// <summary>是否被另一类队列占着（一键制作在跑时字幕队列不能开始，反之亦然）</summary>
-        public static bool IsBlockedByOther(bool dualAudio) { return _running && _runningDual != dualAudio; }
+        /// <summary>是否被另一类队列占着（其它队列工作中）</summary>
+        public static bool IsBlockedByOther(TaskKind kind) { return _running && _runningKind != kind; }
+
+        /// <summary>队列名字：字幕队列 / 一键制作队列 / 伴奏分离队列</summary>
+        public static string KindName(TaskKind kind)
+        {
+            if (kind == TaskKind.OneClick) return "一键制作队列";
+            if (kind == TaskKind.Separation) return "伴奏分离队列";
+            return "字幕队列";
+        }
 
         private static Dispatcher Ui
         {
@@ -154,15 +186,24 @@ namespace KTV_MV_maker
             return d;
         }
 
-        /// <summary>从主界面加一条任务（参数已经是快照，之后主界面再改不影响已加入的任务）</summary>
+        /// <summary>加一条「只烧双排歌词」的任务</summary>
         public static MvTask Add(string video, string lyricPath, string outPath, ExportOptions options, KrcLyrics lyrics)
         {
-            return Add(video, lyricPath, outPath, options, lyrics, false, "", 128, false, false);
+            return Add(video, lyricPath, outPath, options, lyrics, TaskKind.Subtitle, "", 128, false, false, false, false);
         }
 
-        /// <summary>加一条任务；dualAudio=true 时走一键制作流水线（分离伴奏 + 双音轨）</summary>
+        /// <summary>加一条伴奏分离任务（分离伴奏；可选合成双音轨 + 可选转 AAC）</summary>
+        public static MvTask AddSeparation(string video, string outPath, string sepModel, int aacBitrate,
+                                           bool sepDenoise, bool useVocalsAsInst, bool muxVideo, bool convertAac)
+        {
+            return Add(video, "", outPath, null, null, TaskKind.Separation, sepModel, aacBitrate,
+                       sepDenoise, useVocalsAsInst, muxVideo, convertAac);
+        }
+
+        /// <summary>加一条任务：kind 决定走哪条流水线</summary>
         public static MvTask Add(string video, string lyricPath, string outPath, ExportOptions options, KrcLyrics lyrics,
-                                 bool dualAudio, string sepModel, int aacBitrate, bool sepDenoise, bool useVocalsAsInst)
+                                 TaskKind kind, string sepModel, int aacBitrate, bool sepDenoise, bool useVocalsAsInst,
+                                 bool muxVideo, bool convertAac)
         {
             MvTask t = new MvTask();
             t.Id = ++_seq;
@@ -171,11 +212,13 @@ namespace KTV_MV_maker
             t.OutPath = outPath;
             t.Options = options;
             t.Lyrics = CloneLyrics(lyrics);
-            t.DualAudio = dualAudio;
+            t.Kind = kind;
             t.SepModel = sepModel ?? "";
             t.AacBitrate = aacBitrate <= 0 ? 128 : aacBitrate;
             t.SepDenoise = sepDenoise;
             t.UseVocalsAsInst = useVocalsAsInst;
+            t.SepMux = muxVideo;
+            t.SepAac = convertAac;
             t.Status = "等待中";
             lock (_gate) { Tasks.Add(t); }
             RaiseChanged();
@@ -217,16 +260,16 @@ namespace KTV_MV_maker
             RaiseChanged();
         }
 
-        public static void Start(string ffmpegPath, int concurrency, bool dualAudio)
+        public static void Start(string ffmpegPath, int concurrency, TaskKind kind)
         {
             if (_running) return;
             _ffmpegPath = ffmpegPath;
-            // 并行 1–3 条；两类队列互斥（一键制作在跑时字幕队列不能开始，反之亦然），
+            // 并行 1–3 条；三类队列互斥，同一时刻只允许一类在跑，
             // 避免「分离 + 多路编码」叠在一起把 CPU 打满。
             if (concurrency < 1) concurrency = 1;
             if (concurrency > 3) concurrency = 3;
             _concurrency = concurrency;
-            _runningDual = dualAudio;
+            _runningKind = kind;
             _stopRequested = false;
             _workers = _concurrency;
             _running = true;
@@ -319,8 +362,8 @@ namespace KTV_MV_maker
                     {
                         for (int i = 0; i < Tasks.Count; i++)
                         {
-                            // 只领本类任务：字幕队列和一键制作队列互不抢活
-                            if (Tasks[i].Status == "等待中" && !Tasks[i].Claimed && Tasks[i].DualAudio == _runningDual)
+                            // 只领本类任务：三类队列互不抢活
+                            if (Tasks[i].Status == "等待中" && !Tasks[i].Claimed && Tasks[i].Kind == _runningKind)
                             {
                                 t = Tasks[i];
                                 t.Claimed = true;
@@ -337,11 +380,38 @@ namespace KTV_MV_maker
                 int left = Interlocked.Decrement(ref _workers);
                 if (left <= 0)
                 {
-                    _running = false;
-                    _stopRequested = false;
-                    RaiseChanged();
+                    // 收尾：如果刚好有本类任务在这瞬间入队，重新拉起一个工作线程把它领走，
+                    // 否则任务会卡在「等待中」而队列已经停了。
+                    if (!_stopRequested && HasPendingForRunningKind())
+                    {
+                        Interlocked.Increment(ref _workers);
+                        Thread again = new Thread(delegate() { WorkerLoop(); });
+                        again.IsBackground = true;
+                        again.Name = "MvQueueWorker";
+                        again.Start();
+                    }
+                    else
+                    {
+                        _running = false;
+                        _stopRequested = false;
+                        RaiseChanged();
+                    }
                 }
             }
+        }
+
+        /// <summary>是否还有本类队列里「等待中且未被领取」的任务</summary>
+        private static bool HasPendingForRunningKind()
+        {
+            lock (_gate)
+            {
+                for (int i = 0; i < Tasks.Count; i++)
+                {
+                    MvTask t = Tasks[i];
+                    if (t.Status == "等待中" && !t.Claimed && t.Kind == _runningKind) return true;
+                }
+            }
+            return false;
         }
 
         private static void SetState(MvTask t, string status, int progress, string message)
@@ -358,15 +428,32 @@ namespace KTV_MV_maker
 
         private static void RunOne(MvTask t)
         {
-            SetState(t, "转换中", 0, t.DualAudio ? "分离伴奏…" : "");
+            string first = t.Kind == TaskKind.Subtitle ? "" : "分离伴奏…";
+            SetState(t, "转换中", 0, first);
             string jobTmp = Path.Combine(AppPaths.Combine("mv_tmp"), "queue_" + t.Id);
             try
             {
                 if (!File.Exists(t.VideoPath)) { SetState(t, "失败", 0, "视频文件不存在"); return; }
-                if (t.Lyrics == null || t.Lyrics.Lines.Count == 0) { SetState(t, "失败", 0, "歌词为空"); return; }
+                if (t.Kind != TaskKind.Separation && (t.Lyrics == null || t.Lyrics.Lines.Count == 0))
+                { SetState(t, "失败", 0, "歌词为空"); return; }
+
+                // ---- 伴奏分离：分离伴奏 →（可选）伴奏转 AAC →（可选）合成双音轨 ----
+                if (t.Kind == TaskKind.Separation)
+                {
+                    string sepErr;
+                    bool okSep = SepPipeline.Run(_ffmpegPath, t.VideoPath, t.OutPath, t.SepModel, t.AacBitrate,
+                        t.SepDenoise, t.UseVocalsAsInst, t.SepMux, t.SepAac, jobTmp,
+                        delegate(int percent, string text) { SetState(t, null, percent, text); }, out sepErr);
+                    if (okSep)
+                        SetState(t, "已完成", 100, t.SepMux ? "双音轨：1 原唱 / 2 伴奏" : "伴奏 / 人声已分离（未合成视频）");
+                    else
+                        SetState(t, "失败", -1, string.IsNullOrEmpty(sepErr) ? "伴奏分离失败（未返回原因）" : sepErr);
+                    try { if (Directory.Exists(jobTmp)) Directory.Delete(jobTmp, true); } catch { }
+                    return;
+                }
 
                 // ---- 一键制作：分离伴奏 → 转 AAC → 烧双排歌词 → 双音轨封装 ----
-                if (t.DualAudio)
+                if (t.Kind == TaskKind.OneClick)
                 {
                     string err;
                     bool okDual = OneClickPipeline.Run(_ffmpegPath, t.VideoPath, t.LyricPath, t.OutPath,

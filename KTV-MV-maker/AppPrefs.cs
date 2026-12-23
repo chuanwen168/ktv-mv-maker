@@ -15,6 +15,14 @@ namespace KTV_MV_maker
         public const string SepBitrate = "sep.bitrate";
         public const string SepDenoise = "sep.denoise";
         public const string SepStem = "sep.stem";
+        /// <summary>伴奏分离：是否合成双音轨视频</summary>
+        public const string SepMux = "sep.mux";
+        /// <summary>伴奏分离：是否单独把伴奏转 AAC</summary>
+        public const string SepAac = "sep.aac";
+        /// <summary>各队列上次选的并行数（1–3）</summary>
+        public const string QueueParSub = "queue.par.sub";
+        public const string QueueParOne = "queue.par.one";
+        public const string QueueParSep = "queue.par.sep";
 
         private static Dictionary<string, string> _map;
 

@@ -230,7 +230,7 @@
 
                 <TextBlock Grid.Column="7" Text="并行：" Style="{StaticResource Label}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                 <ComboBox Grid.Column="8" x:Name="cmbParallel" Width="64" Height="28" VerticalAlignment="Center"
-                          ToolTip="同时跑几条（1–3）。一键制作和字幕队列互斥：一边在跑，另一边要等它结束">
+                          ToolTip="同时跑几条（1–3）。三类队列互斥：一边在跑，另一边要等它结束">
                     <ComboBoxItem Content="1"/>
                     <ComboBoxItem Content="2" IsSelected="True"/>
                     <ComboBoxItem Content="3"/>
@@ -253,7 +253,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="240"/>
-                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="148"/>
                             <ColumnDefinition Width="84"/>
                             <ColumnDefinition Width="132"/>
                             <ColumnDefinition Width="*"/>
@@ -280,7 +280,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="240"/>
-                                        <ColumnDefinition Width="116"/>
+                                        <ColumnDefinition Width="148"/>
                                         <ColumnDefinition Width="84"/>
                                         <ColumnDefinition Width="132"/>
                                         <ColumnDefinition Width="*"/>

@@ -114,42 +114,13 @@ namespace KTV_MV_maker
                     return false;
                 }
 
-                // ---------- 4. 双音轨封装 ----------
+                // ---------- 4. 双音轨封装（音轨1 原唱 / 音轨2 伴奏） ----------
                 report(90, "封装双音轨（1 原唱 / 2 伴奏）…");
                 bool srcHasAudio = HasAudio(ffprobe, videoPath);
-                string outDir = Path.GetDirectoryName(outPath);
-                if (!string.IsNullOrEmpty(outDir) && !Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
-                string tmpOut = outPath + ".part.mp4";
-
-                StringBuilder mux = new StringBuilder();
-                mux.Append("-y -v error -i \"").Append(subPath).Append("\" -i \"").Append(aacPath).Append("\" -map 0:v:0 ");
-                if (srcHasAudio) mux.Append("-map 0:a:0 ");
-                mux.Append("-map 1:a:0 -c:v copy -c:a copy ");
-                if (srcHasAudio)
+                string muxErr;
+                if (!DualAudioMux.Mux(ffmpegPath, ffprobe, subPath, aacPath, outPath, out muxErr))
                 {
-                    // mp4 不保存 per-stream title，播放器读的是 handler_name，两个都写
-                    mux.Append("-metadata:s:a:0 title=\"原唱\" -metadata:s:a:0 handler_name=\"原唱\" -metadata:s:a:0 language=chi -disposition:a:0 default ");
-                    mux.Append("-metadata:s:a:1 title=\"伴奏\" -metadata:s:a:1 handler_name=\"伴奏\" -metadata:s:a:1 language=chi -disposition:a:1 0 ");
-                }
-                else
-                {
-                    mux.Append("-metadata:s:a:0 title=\"伴奏\" -metadata:s:a:0 handler_name=\"伴奏\" -metadata:s:a:0 language=chi -disposition:a:0 default ");
-                }
-                mux.Append("-movflags +faststart \"").Append(tmpOut).Append("\"");
-
-                if (!RunFfmpeg(ffmpegPath, mux.ToString(), out ferr) || !File.Exists(tmpOut))
-                {
-                    error = "封装双音轨失败：" + Short(ferr);
-                    return false;
-                }
-                try
-                {
-                    if (File.Exists(outPath)) File.Delete(outPath);
-                    File.Move(tmpOut, outPath);
-                }
-                catch (Exception exMove)
-                {
-                    error = "写入输出文件失败：" + exMove.Message;
+                    error = muxErr;
                     return false;
                 }
 
@@ -197,6 +168,10 @@ namespace KTV_MV_maker
             o.WatermarkPath = s.WatermarkPath;
             o.WatermarkPosition = s.WatermarkPosition;
             o.WatermarkWidthPercent = s.WatermarkWidthPercent;
+            o.WatermarkHeightPercent = s.WatermarkHeightPercent;
+            o.WatermarkFreePosition = s.WatermarkFreePosition;
+            o.WatermarkXPercent = s.WatermarkXPercent;
+            o.WatermarkYPercent = s.WatermarkYPercent;
             o.WatermarkOpacity = s.WatermarkOpacity;
             return o;
         }

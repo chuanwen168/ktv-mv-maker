@@ -117,6 +117,9 @@ namespace KTV_MV_maker
         {
             if (_inst != IntPtr.Zero) return true;
             if (!IsAvailable()) return false;
+            // 先把 fonts\ 目录的字体私有加载进本进程：libvlc 的 libass 只在系统字体里找，
+            // 私有加载后不安装也能渲染（必须在 libvlc_new 之前做，renderer 创建时才枚举字体）
+            try { FontPrivateLoad.EnsureLoadedDir(AppPaths.Combine("fonts")); } catch { }
             VlcNative.SetDllDirectory(AppPaths.Combine("libvlc"));
             string[] argv = new string[] { "--no-video-title-show", "--quiet" };
             _inst = VlcNative.libvlc_new(2, argv);

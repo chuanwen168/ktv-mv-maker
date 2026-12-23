@@ -1,28 +1,30 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace KTV_MV_maker
 {
     /// <summary>
-    /// 伴奏分离窗口：选视频/音频 → 本地 MDX 模型拆成人声 + 伴奏，
-    /// 可选把伴奏合成回原视频音轨，直接载入主窗口继续做字幕。
+    /// 伴奏分离窗口：选视频（可多选）→ 本地 MDX 模型拆人声 / 伴奏 → 伴奏自动转 AAC（码率可选）
+    /// → 与源视频合成双音轨：音轨1 原唱（源文件音轨）/ 音轨2 伴奏。
+    /// 任务统一排进「伴奏分离队列」，与字幕队列、一键制作队列互斥（同时只允许一个队列在跑）。
+    /// 输出：源文件名_双音轨.mp4。
     /// </summary>
     public partial class SeparateWindow : Window
     {
         private readonly string _ffmpeg;
-        private Action<string> _loadVideoCallback;    // 把结果视频送回主窗口
-
-        private volatile bool _running;
-        private SepJob _job;
-        private string _outInst = "";
-        private string _outVoc = "";
-        private string _outVideo = "";
+        private readonly ObservableCollection<string> _files = new ObservableCollection<string>();
+        private Action _openQueue;
+        private bool _engineReady;
+        /// <summary>「立即开始」的单条任务是否正在跑（跑的时候不让再入队 / 再点）</summary>
+        private bool _busy;
 
         public SeparateWindow(string ffmpegPath)
         {
@@ -33,32 +35,44 @@ namespace KTV_MV_maker
             Background = (Brush)Resources["Bg"];
             Foreground = (Brush)Resources["Text"];
 
+            lstFiles.ItemsSource = _files;
+            _files.CollectionChanged += delegate { UpdateFileHint(); };
+
             LoadModels();
             txtOutDir.Text = "";
+            SelectBitrate(AppPrefs.GetInt(AppPrefs.SepBitrate, 128));
+            chkDenoise.IsChecked = AppPrefs.GetBool(AppPrefs.SepDenoise, false);
+            // 两个输出选项都要用户勾选才做（默认只分离，不合成、不转码）
+            chkMuxVideo.IsChecked = AppPrefs.GetBool(AppPrefs.SepMux, false);
+            chkAac.IsChecked = AppPrefs.GetBool(AppPrefs.SepAac, false);
+            UpdateOptionsUi();
 
             string reason;
-            if (!SeparatorEngine.IsAvailable(out reason))
+            _engineReady = SeparatorEngine.IsAvailable(out reason);
+            if (!_engineReady)
             {
-                btnStart.IsEnabled = false;
                 txtStatus.Text = "分离引擎未就绪";
                 AppendLog(reason);
             }
+
+            TaskQueueService.Changed += QueueChanged;
+            Closed += delegate { TaskQueueService.Changed -= QueueChanged; };
+
+            UpdateFileHint();
+            RefreshQueueSummary();
         }
 
-        /// <summary>主窗口注册：把分离出的伴奏版视频载入预览</summary>
-        public void SetLoadVideoCallback(Action<string> cb)
+        /// <summary>主窗口注册：点「打开分离队列」时由主窗口统一打开队列窗口</summary>
+        public void SetQueueOpenCallback(Action cb)
         {
-            _loadVideoCallback = cb;
+            _openQueue = cb;
         }
 
-        /// <summary>主窗口已经打开了某个视频时，默认填进来</summary>
+        /// <summary>主窗口已经打开了某个视频时，默认把它加进待分离列表</summary>
         public void SetInputFile(string path)
         {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-            txtInput.Text = path;
-            if (string.IsNullOrEmpty(txtOutDir.Text.Trim())) txtOutDir.Text = Path.GetDirectoryName(path);
-            // 「同时生成伴奏版视频」默认不勾：需要时才手动勾上（默认只出两个 wav，省时间）
-            txtStatus.Text = "已选择：" + Path.GetFileName(path);
+            AddFile(path);
+            txtStatus.Text = "已添加：" + Path.GetFileName(path);
         }
 
         // ---------------- 初始化 ----------------
@@ -99,6 +113,27 @@ namespace KTV_MV_maker
             }
         }
 
+        private void SelectBitrate(int kbps)
+        {
+            for (int i = 0; i < cmbBitrate.Items.Count; i++)
+            {
+                var item = cmbBitrate.Items[i] as ComboBoxItem;
+                if (item == null || item.Tag == null) continue;
+                int v;
+                if (int.TryParse(item.Tag.ToString(), out v) && v == kbps) { cmbBitrate.SelectedIndex = i; return; }
+            }
+            cmbBitrate.SelectedIndex = 2;   // 128
+        }
+
+        /// <summary>当前下拉里选的伴奏码率（kbps）</summary>
+        private int Bitrate()
+        {
+            var item = cmbBitrate.SelectedItem as ComboBoxItem;
+            int n = 128;
+            if (item != null && item.Tag != null) int.TryParse(item.Tag.ToString(), out n);
+            return n < 32 ? 128 : n;
+        }
+
         private void AppendLog(string line)
         {
             if (string.IsNullOrEmpty(line)) return;
@@ -112,70 +147,364 @@ namespace KTV_MV_maker
             txtLog.ScrollToEnd();
         }
 
-        // ---------------- 浏览 ----------------
+        // ---------------- 文件列表 ----------------
 
-        private void BtnBrowseInput_Click(object sender, RoutedEventArgs e)
+        private void BtnAddFiles_Click(object sender, RoutedEventArgs e)
         {
             var dlg = new OpenFileDialog();
-            dlg.Title = "选择要分离的视频或音频";
+            dlg.Title = "选择要分离的视频或音频（可多选）";
+            dlg.Multiselect = true;
             dlg.Filter = "视频/音频 (*.mp4;*.mkv;*.avi;*.mov;*.flv;*.wmv;*.ts;*.mp3;*.wav;*.flac;*.m4a;*.aac)"
                        + "|*.mp4;*.mkv;*.avi;*.mov;*.flv;*.wmv;*.ts;*.webm;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg"
                        + "|视频 (*.mp4;*.mkv;*.avi;*.mov)|*.mp4;*.mkv;*.avi;*.mov|音频 (*.mp3;*.wav;*.flac;*.m4a)|*.mp3;*.wav;*.flac;*.m4a|所有文件 (*.*)|*.*";
-            if (dlg.ShowDialog(this) == true)
-            {
-                txtInput.Text = dlg.FileName;
-                string dir = Path.GetDirectoryName(dlg.FileName);
-                if (string.IsNullOrEmpty(txtOutDir.Text.Trim()) && !string.IsNullOrEmpty(dir)) txtOutDir.Text = dir;
-                chkMuxVideo.IsEnabled = SeparatorEngine.IsVideo(dlg.FileName);
-                if (!SeparatorEngine.IsVideo(dlg.FileName)) chkMuxVideo.IsChecked = false;
-                // 视频也不再自动勾「同时生成伴奏版视频」，默认只出两个 wav
-                txtStatus.Text = "已选择：" + Path.GetFileName(dlg.FileName);
-            }
+            if (dlg.ShowDialog(this) != true) return;
+            for (int i = 0; i < dlg.FileNames.Length; i++) AddFile(dlg.FileNames[i]);
+            if (dlg.FileNames.Length > 0)
+                txtStatus.Text = "已添加 " + dlg.FileNames.Length + " 个文件，点「加入分离队列」开始";
         }
+
+        private void BtnRemoveFiles_Click(object sender, RoutedEventArgs e)
+        {
+            if (lstFiles.SelectedItems.Count == 0) { MessageBox.Show(this, "先在列表里选中要移除的文件。", "提示"); return; }
+            var sel = new List<string>();
+            for (int i = 0; i < lstFiles.SelectedItems.Count; i++) sel.Add((string)lstFiles.SelectedItems[i]);
+            for (int i = 0; i < sel.Count; i++) _files.Remove(sel[i]);
+        }
+
+        private void BtnClearFiles_Click(object sender, RoutedEventArgs e)
+        {
+            _files.Clear();
+            txtStatus.Text = "列表已清空";
+        }
+
+        private void AddFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            if (!SeparatorEngine.IsVideo(path) && !SeparatorEngine.IsAudio(path))
+            {
+                AppendLog("跳过不认识的文件类型：" + Path.GetFileName(path));
+                return;
+            }
+            for (int i = 0; i < _files.Count; i++)
+                if (string.Equals(_files[i], path, StringComparison.OrdinalIgnoreCase)) return;   // 已在列表里
+
+            _files.Add(path);
+            AppendLog("已添加：" + Path.GetFileName(path));
+            if (string.IsNullOrEmpty(txtOutDir.Text.Trim()))
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) txtOutDir.Text = dir;
+            }
+            UpdateFileHint();
+        }
+
+        private void UpdateFileHint()
+        {
+            txtFileHint.Text = _files.Count == 0
+                ? "待分离文件：单个文件可直接「立即开始」，多个文件「加入分离队列」按顺序处理"
+                : (_files.Count == 1
+                    ? "待分离文件：共 1 个（可直接「立即开始」，不用进队列）"
+                    : "待分离文件：共 " + _files.Count + " 个（多个文件请「加入分离队列」）");
+            // 空列表时在列表区显示"拖到这里"的提示
+            if (txtDropHint != null)
+                txtDropHint.Visibility = _files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateButtons();
+        }
+
+        // ---------------- 拖入文件 ----------------
+
+        private void Window_DragOver(object sender, DragEventArgs e)
+        {
+            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+
+        /// <summary>拖入文件或文件夹：整文件夹只取第一层，视频与音频都收</summary>
+        private void Window_Drop(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] items = (string[])e.Data.GetData(DataFormats.FileDrop);
+            int before = _files.Count;
+            for (int i = 0; i < items.Length; i++)
+            {
+                string p = items[i];
+                if (Directory.Exists(p))
+                {
+                    string[] fs;
+                    try { fs = Directory.GetFiles(p); } catch { continue; }
+                    for (int j = 0; j < fs.Length; j++) AddFile(fs[j]);
+                }
+                else AddFile(p);
+            }
+            int added = _files.Count - before;
+            if (added > 0)
+            {
+                txtStatus.Text = "已拖入 " + added + " 个文件"
+                    + (_files.Count == 1 ? "，单个文件可直接「立即开始」" : "，多个文件请「加入分离队列」");
+            }
+            else
+            {
+                txtStatus.Text = "没有可用文件：支持 mp4/mkv/avi/mov/flv/wmv/ts/webm 与 mp3/wav/flac/m4a/aac/ogg";
+            }
+            UpdateFileHint();
+            e.Handled = true;
+        }
+
+        /// <summary>按钮可用性：立即开始只对单个文件开放；有任务在跑时禁止再开</summary>
+        private void UpdateButtons()
+        {
+            bool running = TaskQueueService.IsRunning;
+            if (btnStartNow != null)
+            {
+                btnStartNow.IsEnabled = _engineReady && !_busy && _files.Count == 1 && !running;
+                btnStartNow.ToolTip = _files.Count > 1
+                    ? "只有一个文件时才用立即开始；多个文件请「加入分离队列」"
+                    : (running
+                        ? "其它队列工作中：" + TaskQueueService.KindName(TaskQueueService.RunningKind) + "正在运行，等它结束"
+                        : "只有一个文件时直接开跑，不进队列");
+            }
+            if (btnAddQueue != null)
+                btnAddQueue.IsEnabled = _engineReady && !_busy && _files.Count > 0;
+        }
+
+        // ---------------- 输出目录 / 码率 ----------------
 
         private void BtnBrowseOut_Click(object sender, RoutedEventArgs e)
         {
             var dlg = new System.Windows.Forms.FolderBrowserDialog();
-            dlg.Description = "选择分离结果输出目录（留空则输出到源文件同目录）";
+            dlg.Description = "选择输出目录（留空则输出到源文件同目录）";
             if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK) txtOutDir.Text = dlg.SelectedPath;
         }
 
-        /// <summary>打开输出目录（分离结果都在这里，省得手动找）</summary>
+        /// <summary>打开输出目录（没填就用第一个文件所在目录）</summary>
         private void BtnOpenOutDir_Click(object sender, RoutedEventArgs e)
         {
-            string dir = OutDir();
-            if (string.IsNullOrEmpty(dir))
+            string dir = txtOutDir.Text.Trim();
+            if (dir.Length == 0 && _files.Count > 0) dir = Path.GetDirectoryName(_files[0]);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
             {
-                MessageBox.Show(this, "还没有输出目录：先选输入文件，或手动点「选择…」指定目录。", "提示");
-                return;
-            }
-            if (!Directory.Exists(dir))
-            {
-                MessageBox.Show(this, "目录不存在：\n" + dir, "提示");
+                MessageBox.Show(this, "还没有输出目录：先添加文件，或点「选择…」指定目录。", "提示");
                 return;
             }
             Process.Start("explorer.exe", "\"" + dir + "\"");
         }
 
-        // ---------------- 开始 / 停止 ----------------
-
-        private string OutDir()
+        private void CmbBitrate_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string d = txtOutDir.Text.Trim();
-            if (d.Length > 0) return d;
-            string inp = txtInput.Text.Trim();
-            if (inp.Length > 0) return Path.GetDirectoryName(inp);
-            return "";
+            if (txtBitrateHint == null) return;
+            if (IsLoaded) AppPrefs.SetInt(AppPrefs.SepBitrate, Bitrate());
+            UpdateOptionsUi();
         }
 
-        private void BtnStart_Click(object sender, RoutedEventArgs e)
+        private void ChkDenoise_Click(object sender, RoutedEventArgs e)
         {
-            if (_running) return;
+            AppPrefs.SetBool(AppPrefs.SepDenoise, chkDenoise.IsChecked == true);
+        }
 
-            string input = txtInput.Text.Trim();
-            if (input.Length == 0 || !File.Exists(input))
+        private void ChkMuxVideo_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateOptionsUi();
+            AppPrefs.SetBool(AppPrefs.SepMux, chkMuxVideo.IsChecked == true);
+        }
+
+        private void ChkAac_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateOptionsUi();
+            AppPrefs.SetBool(AppPrefs.SepAac, chkAac.IsChecked == true);
+        }
+
+        /// <summary>没勾「合成双音轨」时 AAC 转码和码率都不可用；输出说明跟着选项变</summary>
+        private void UpdateOptionsUi()
+        {
+            bool mux = chkMuxVideo != null && chkMuxVideo.IsChecked == true;
+            bool aac = chkAac != null && chkAac.IsChecked == true && mux;
+
+            if (chkAac != null) chkAac.IsEnabled = mux;
+            if (cmbBitrate != null) cmbBitrate.IsEnabled = mux && aac;
+            if (txtBitrateHint != null) txtBitrateHint.Text = (mux && aac) ? "伴奏按此码率转 AAC" : "不单独转码";
+
+            if (txtOutHint != null)
             {
-                MessageBox.Show(this, "请先选择存在的视频或音频文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!mux)
+                    txtOutHint.Text = "输出：源文件名_Instrumental.wav / _Vocals.wav（只分离伴奏，不合成视频、不转码）";
+                else if (aac)
+                    txtOutHint.Text = "输出：源文件名_双音轨.mp4 · 音轨1 原唱（取自源文件）· 音轨2 伴奏（转 AAC " + Bitrate() + " kbps）";
+                else
+                    txtOutHint.Text = "输出：源文件名_双音轨.mp4 · 音轨1 原唱（取自源文件）· 音轨2 伴奏（不单独转码，封装时直接编码）";
+            }
+        }
+
+        // ---------------- 立即开始（单个文件，不进队列） ----------------
+
+        /// <summary>单个文件：直接在本窗口跑完，不走队列（多个文件仍走队列）</summary>
+        private void BtnStartNow_Click(object sender, RoutedEventArgs e)
+        {
+            if (_busy) return;
+            if (_files.Count == 0)
+            {
+                MessageBox.Show(this, "先添加要分离的文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_files.Count > 1)
+            {
+                MessageBox.Show(this, "列表里有 " + _files.Count + " 个文件，请用「加入分离队列」按顺序处理；\n"
+                                    + "「立即开始」只在单个文件时使用。", "提示",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var model = cmbModel.SelectedItem as SepModelInfo;
+            if (model == null || !_engineReady)
+            {
+                MessageBox.Show(this, "分离引擎或模型未就绪，请检查 plugins\\separator。", "提示",
+                                MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (TaskQueueService.IsRunning)
+            {
+                MessageBox.Show(this, "其它队列工作中：" + TaskQueueService.KindName(TaskQueueService.RunningKind)
+                                    + "正在运行。\n同时只允许一个任务在跑（避免 CPU 打满），等它结束后再开始。",
+                                "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            string input = _files[0];
+            if (!File.Exists(input))
+            {
+                MessageBox.Show(this, "文件不存在：" + input, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            int bitrate = Bitrate();
+            bool denoise = chkDenoise.IsChecked == true;
+            bool mux = chkMuxVideo.IsChecked == true;
+            bool aac = mux && chkAac.IsChecked == true;
+
+            string outPath = BuildPlainOutPath(input, mux);
+            if (File.Exists(outPath))
+            {
+                if (MessageBox.Show(this, "输出文件已存在，会被覆盖：\n" + outPath + "\n\n继续？", "确认",
+                                    MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+                    return;
+            }
+
+            AppPrefs.SetAll(AppPrefs.SepModel, model.FileName,
+                            AppPrefs.SepBitrate, bitrate.ToString(),
+                            AppPrefs.SepDenoise, denoise ? "1" : "0",
+                            AppPrefs.SepMux, mux ? "1" : "0",
+                            AppPrefs.SepAac, aac ? "1" : "0");
+
+            StartImmediate(input, outPath, model.FileName, bitrate, denoise, mux, aac);
+        }
+
+        /// <summary>后台跑一条分离任务，进度写回本窗口（不经过队列）</summary>
+        private void StartImmediate(string input, string outPath, string model, int bitrate,
+                                    bool denoise, bool mux, bool aac)
+        {
+            _busy = true;
+            UpdateButtons();
+            pbJob.Visibility = Visibility.Visible;
+            pbJob.Value = 0;
+            txtStatus.Text = "正在分离…（单个文件直接执行，不进队列）";
+            AppendLog("立即开始：" + Path.GetFileName(input) + " → " + Path.GetFileName(outPath));
+
+            string jobTmp = Path.Combine(AppPaths.Combine("mv_tmp"), "sep_now_" + DateTime.Now.ToString("HHmmssfff"));
+
+            Thread th = new Thread(delegate()
+            {
+                string err = "";
+                bool ok = false;
+                try
+                {
+                    ok = SepPipeline.Run(_ffmpeg, input, outPath, model, bitrate, denoise, false, mux, aac, jobTmp,
+                        delegate(int p, string t)
+                        {
+                            Ui(delegate
+                            {
+                                if (p > pbJob.Value) pbJob.Value = p;
+                                txtStatus.Text = t;
+                            });
+                        }, out err);
+                }
+                catch (Exception ex) { err = ex.Message; }
+
+                Ui(delegate
+                {
+                    _busy = false;
+                    pbJob.Visibility = Visibility.Collapsed;
+                    if (ok)
+                    {
+                        txtStatus.Text = "已完成：" + Path.GetFileName(outPath);
+                        AppendLog("完成：" + Path.GetFileName(outPath));
+                        _files.Remove(input);
+                    }
+                    else
+                    {
+                        txtStatus.Text = "失败：" + err;
+                        AppendLog("失败：" + err);
+                    }
+                    UpdateFileHint();     // 内部会刷新按钮状态
+                });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void Ui(Action a)
+        {
+            if (!Dispatcher.CheckAccess()) Dispatcher.BeginInvoke(a);
+            else a();
+        }
+
+        // ---------------- 加入队列 ----------------
+
+        /// <summary>
+        /// 输出路径：勾了「合成双音轨」→ 源文件名_双音轨.mp4（音频源 .m4a，重名自动加 (1)(2)…）；
+        /// 否则 → 源文件名_Instrumental.wav（伴奏/人声两个 wav 一起写到这个目录）。
+        /// </summary>
+        private string BuildOutPath(string input, bool mux)
+        {
+            string dir = txtOutDir.Text.Trim();
+            if (dir.Length == 0) dir = Path.GetDirectoryName(input);
+            if (string.IsNullOrEmpty(dir)) dir = AppPaths.BaseDir;
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); }
+            catch { }
+
+            string baseName = Path.GetFileNameWithoutExtension(input);
+            if (!mux) return Path.Combine(dir, baseName + "_Instrumental.wav");
+
+            string ext = SeparatorEngine.IsVideo(input) ? ".mp4" : ".m4a";
+            string p = Path.Combine(dir, baseName + "_双音轨" + ext);
+            for (int i = 1; File.Exists(p) && i < 1000; i++)
+                p = Path.Combine(dir, baseName + "_双音轨(" + i + ")" + ext);
+            return p;
+        }
+
+        /// <summary>同上，但不自动改名（「立即开始」会先问要不要覆盖，路径保持干净）</summary>
+        private string BuildPlainOutPath(string input, bool mux)
+        {
+            string dir = txtOutDir.Text.Trim();
+            if (dir.Length == 0) dir = Path.GetDirectoryName(input);
+            if (string.IsNullOrEmpty(dir)) dir = AppPaths.BaseDir;
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); }
+            catch { }
+
+            string baseName = Path.GetFileNameWithoutExtension(input);
+            if (!mux) return Path.Combine(dir, baseName + "_Instrumental.wav");
+            string ext = SeparatorEngine.IsVideo(input) ? ".mp4" : ".m4a";
+            return Path.Combine(dir, baseName + "_双音轨" + ext);
+        }
+
+        private void BtnAddQueue_Click(object sender, RoutedEventArgs e)
+        {
+            if (_busy)
+            {
+                MessageBox.Show(this, "正在分离当前文件，等它跑完再把其它文件加入队列。", "提示",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_files.Count == 0)
+            {
+                MessageBox.Show(this, "先添加要分离的文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             var model = cmbModel.SelectedItem as SepModelInfo;
@@ -185,189 +514,106 @@ namespace KTV_MV_maker
                                 MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            string outDir = OutDir();
-            if (string.IsNullOrEmpty(outDir))
+            if (!_engineReady)
             {
-                MessageBox.Show(this, "请选择输出目录。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-            try { if (!Directory.Exists(outDir)) Directory.CreateDirectory(outDir); }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "输出目录不可用：" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, "分离引擎未就绪，请检查 plugins\\separator。", "提示",
+                                MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-            txtLog.Clear();
-            _outInst = ""; _outVoc = ""; _outVideo = "";
-            txtInst.Text = "—"; txtVoc.Text = "—";
-            btnPlayInst.IsEnabled = false; btnPlayVoc.IsEnabled = false; btnLoad.IsEnabled = false;
+            int bitrate = Bitrate();
+            bool denoise = chkDenoise.IsChecked == true;
+            bool mux = chkMuxVideo.IsChecked == true;
+            bool aac = mux && chkAac.IsChecked == true;
+            AppPrefs.SetAll(AppPrefs.SepModel, model.FileName,
+                            AppPrefs.SepBitrate, bitrate.ToString(),
+                            AppPrefs.SepDenoise, denoise ? "1" : "0",
+                            AppPrefs.SepMux, mux ? "1" : "0",
+                            AppPrefs.SepAac, aac ? "1" : "0");
 
-            _running = true;
-            btnStart.IsEnabled = false;
-            btnStop.IsEnabled = true;
-            progress.Value = 0;
-            progress.IsIndeterminate = true;
-            txtStatus.Text = "正在分离…（首次加载模型稍慢，可看下方日志）";
-            AppendLog("引擎：" + (SeparatorEngine.IsDevMode ? "开发模式（python + sep_engine.py）" : "separator.exe"));
-            AppendLog("模型：" + model.FileName + "　输入：" + Path.GetFileName(input));
-            AppPrefs.Set(AppPrefs.SepModel, model.FileName);      // 记住这个模型，下次默认就是它
-
-            bool mux = chkMuxVideo.IsChecked == true && SeparatorEngine.IsVideo(input);
-            var job = new SepJob(input, model.FileName, outDir, chkDenoise.IsChecked == true);
-            _job = job;
-            job.Progress += delegate(int done, int total)
+            int added = 0;
+            for (int i = 0; i < _files.Count; i++)
             {
-                Dispatcher.BeginInvoke(new Action(delegate
-                {
-                    progress.IsIndeterminate = false;
-                    progress.Value = total <= 0 ? 0 : (done * 100.0 / total);
-                    txtStatus.Text = "正在分离… " + done + "/" + total + " 段";
-                }));
-            };
-            job.Log += delegate(string line) { AppendLog(line); };
-
-            var th = new Thread(delegate()
-            {
-                SepJobResult r = job.Run();
-                string video = "";
-                string err = "";
-                if (r.Ok && mux)
-                {
-                    try
-                    {
-                        Dispatcher.BeginInvoke(new Action(delegate { txtStatus.Text = "正在合成伴奏版视频…"; }));
-                        video = MuxBack(input, r.Instrumental);
-                    }
-                    catch (Exception ex) { err = "合成伴奏版视频失败：" + ex.Message; }
-                }
-                Dispatcher.BeginInvoke(new Action(delegate { Finish(r, video, err); }));
-            });
-            th.IsBackground = true;
-            th.Start();
-        }
-
-        private void BtnStop_Click(object sender, RoutedEventArgs e)
-        {
-            if (_job != null) _job.Cancel();
-            btnStop.IsEnabled = false;
-            txtStatus.Text = "正在停止…";
-        }
-
-        private void Finish(SepJobResult r, string video, string muxError)
-        {
-            _running = false;
-            _job = null;
-            btnStart.IsEnabled = true;
-            btnStop.IsEnabled = false;
-            progress.IsIndeterminate = false;
-
-            if (r.Canceled)
-            {
-                progress.Value = 0;
-                txtStatus.Text = "已停止";
-                AppendLog("任务已取消");
-                return;
+                string input = _files[i];
+                if (!File.Exists(input)) { AppendLog("文件不存在，已跳过：" + input); continue; }
+                string outPath = BuildOutPath(input, mux);
+                TaskQueueService.AddSeparation(input, outPath, model.FileName, bitrate, denoise, false, mux, aac);
+                added++;
+                AppendLog("已加入队列：" + Path.GetFileName(input) + " → " + Path.GetFileName(outPath));
             }
-            if (!r.Ok)
+            _files.Clear();
+
+            if (added == 0)
             {
-                progress.Value = 0;
-                txtStatus.Text = "分离失败";
-                AppendLog("失败：" + r.Error);
-                MessageBox.Show(this, "分离失败：\n" + r.Error, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                txtStatus.Text = "没有可加入的文件";
                 return;
             }
 
-            progress.Value = 100;
-            _outInst = r.Instrumental;
-            _outVoc = r.Vocals;
-            txtInst.Text = r.Instrumental;
-            txtVoc.Text = r.Vocals;
-            btnPlayInst.IsEnabled = File.Exists(r.Instrumental);
-            btnPlayVoc.IsEnabled = File.Exists(r.Vocals);
-            AppendLog("完成，用时 " + Math.Round(r.Seconds, 1) + " 秒");
-
-            if (!string.IsNullOrEmpty(muxError)) AppendLog(muxError);
-
-            if (!string.IsNullOrEmpty(video) && File.Exists(video))
+            string what = mux ? "（合成双音轨）" : "（只分离伴奏）";
+            // 只入队，不自动开始：并行数、开跑时机都由用户在「分离队列」里决定
+            if (TaskQueueService.IsRunning && TaskQueueService.RunningKind != TaskKind.Separation)
             {
-                _outVideo = video;
-                btnLoad.IsEnabled = _loadVideoCallback != null;
-                txtStatus.Text = "完成：伴奏版视频已生成 " + Path.GetFileName(video);
-                AppendLog("伴奏版视频：" + video);
+                string other = TaskQueueService.KindName(TaskQueueService.RunningKind);
+                txtStatus.Text = "已加入伴奏分离队列 " + added + " 个" + what + "；" + other + "工作中，等它结束后到队列里手动开始";
             }
             else
             {
-                txtStatus.Text = "完成：伴奏 / 人声已保存到 " + Path.GetDirectoryName(r.Instrumental);
+                txtStatus.Text = "已加入伴奏分离队列 " + added + " 个" + what + "，到「分离队列」里选并行数后点开始";
             }
+            RefreshQueueSummary();
+            // 不自动开始：把队列窗口叫出来，用户自己选并行数、点「开始执行」
+            if (_openQueue != null) _openQueue();
         }
 
-        /// <summary>把伴奏换回原视频音轨（视频流直接复制，不重新编码）</summary>
-        private string MuxBack(string video, string instrumental)
+        private void BtnOpenQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (!File.Exists(_ffmpeg)) throw new Exception("未找到 ffmpeg：" + _ffmpeg);
-            string dir = Path.GetDirectoryName(video);
-            string name = Path.GetFileNameWithoutExtension(video) + "_伴奏版.mp4";
-            string outPath = Path.Combine(dir, name);
-            for (int i = 1; File.Exists(outPath) && i < 1000; i++)
-            {
-                outPath = Path.Combine(dir, Path.GetFileNameWithoutExtension(video) + "_伴奏版(" + i + ").mp4");
-            }
-            var psi = new ProcessStartInfo(_ffmpeg,
-                "-y -v error -i \"" + video + "\" -i \"" + instrumental + "\" -map 0:v:0 -map 1:a:0 "
-                + "-c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \"" + outPath + "\"");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardError = true;
-            using (var p = Process.Start(psi))
-            {
-                string err = p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                if (p.ExitCode != 0 || !File.Exists(outPath))
-                    throw new Exception(err);
-            }
-            return outPath;
-        }
-
-        // ---------------- 结果操作 ----------------
-
-        private void BtnPlayInst_Click(object sender, RoutedEventArgs e) { PlayFile(_outInst); }
-        private void BtnPlayVoc_Click(object sender, RoutedEventArgs e) { PlayFile(_outVoc); }
-
-        private void PlayFile(string path)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-            }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, "提示"); }
-        }
-
-        private void BtnLoad_Click(object sender, RoutedEventArgs e)
-        {
-            if (!string.IsNullOrEmpty(_outVideo) && File.Exists(_outVideo) && _loadVideoCallback != null)
-            {
-                _loadVideoCallback(_outVideo);
-                Close();
-            }
+            if (_openQueue != null) _openQueue();
+            else MessageBox.Show(this, "请从主界面打开「伴奏分离队列」。", "提示");
         }
 
         private void BtnClose_Click(object sender, RoutedEventArgs e) { Close(); }
 
-        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        // ---------------- 队列状态 ----------------
+
+        private void QueueChanged(object sender, EventArgs e)
         {
-            if (_running)
+            if (!Dispatcher.CheckAccess())
             {
-                if (MessageBox.Show(this, "分离还在进行，关闭会中断任务。确定关闭？", "确认",
-                                    MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                if (_job != null) _job.Cancel();
+                Dispatcher.BeginInvoke(new Action(delegate { QueueChanged(sender, e); }));
+                return;
             }
-            base.OnClosing(e);
+            RefreshQueueSummary();
+        }
+
+        private void RefreshQueueSummary()
+        {
+            if (txtQueueHint == null) return;
+            int total = 0, waiting = 0, running = 0, done = 0, failed = 0;
+            for (int i = 0; i < TaskQueueService.Tasks.Count; i++)
+            {
+                MvTask t = TaskQueueService.Tasks[i];
+                if (t.Kind != TaskKind.Separation) continue;
+                total++;
+                if (t.Status == "等待中") waiting++;
+                else if (t.Status == "转换中") running++;
+                else if (t.Status == "已完成") done++;
+                else if (t.Status == "失败") failed++;
+            }
+            if (total == 0)
+            {
+                txtQueueHint.Text = "伴奏分离队列：暂无任务";
+                UpdateButtons();
+                return;
+            }
+            string s = "伴奏分离队列：共 " + total + " 个";
+            if (waiting > 0) s += " · 等待 " + waiting;
+            if (running > 0) s += " · 进行中 " + running;
+            if (done > 0) s += " · 已完成 " + done;
+            if (failed > 0) s += " · 失败 " + failed;
+            if (TaskQueueService.IsRunning && TaskQueueService.RunningKind != TaskKind.Separation)
+                s += "　（" + TaskQueueService.KindName(TaskQueueService.RunningKind) + "工作中，本队列需等它结束）";
+            txtQueueHint.Text = s;
+            UpdateButtons();
         }
     }
 }

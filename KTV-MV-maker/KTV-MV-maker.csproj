@@ -140,7 +140,13 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="OneClick\OneClickPipeline.cs" />
+    <Compile Include="OneClick\DualAudioMux.cs" />
     <Compile Include="Separator\SeparatorEngine.cs" />
+    <Compile Include="Separator\SepPipeline.cs" />
+    <Compile Include="WmPreviewWindow.cs" />
+    <Compile Include="TextInputWindow.cs" />
+    <Compile Include="StylePreset.cs" />
+    <Compile Include="LoudnormWindow.cs" />
     <Compile Include="ThemePalette.cs" />
     <Compile Include="ChildProc.cs" />
     <Compile Include="LastDir.cs" />

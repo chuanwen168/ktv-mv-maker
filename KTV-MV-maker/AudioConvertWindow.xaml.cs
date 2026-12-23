@@ -61,20 +61,41 @@ namespace KTV_MV_maker
 
         // ---------------- 队列维护 ----------------
 
-        private string[] AudioExts = { ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma" };
+        // 支持常见音频格式，也支持视频容器：视频默认取第一条音频轨道（-map 0:a:0）转 AAC
+        private static readonly string[] AudioExts =
+        {
+            ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wma", ".ape", ".wv",
+            ".aif", ".aiff", ".ac3", ".dts", ".amr", ".mka", ".mp2", ".mpga"
+        };
+        private static readonly string[] VideoExts =
+        {
+            ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".f4v", ".ts", ".m2ts", ".mts",
+            ".webm", ".mpg", ".mpeg", ".rmvb", ".rm", ".3gp", ".vob", ".ogv", ".asf", ".m4v"
+        };
 
-        private bool IsAudio(string path)
+        /// <summary>是不是可转码的文件（音频或带音轨的视频容器）</summary>
+        private bool IsSupported(string path)
         {
             string ext = System.IO.Path.GetExtension(path);
             if (string.IsNullOrEmpty(ext)) return false;
             ext = ext.ToLowerInvariant();
             for (int i = 0; i < AudioExts.Length; i++) if (AudioExts[i] == ext) return true;
+            for (int i = 0; i < VideoExts.Length; i++) if (VideoExts[i] == ext) return true;
+            return false;
+        }
+
+        private static bool IsVideoFile(string path)
+        {
+            string ext = System.IO.Path.GetExtension(path);
+            if (string.IsNullOrEmpty(ext)) return false;
+            ext = ext.ToLowerInvariant();
+            for (int i = 0; i < VideoExts.Length; i++) if (VideoExts[i] == ext) return true;
             return false;
         }
 
         private void AddPath(string path)
         {
-            if (!File.Exists(path) || !IsAudio(path)) return;
+            if (!File.Exists(path) || !IsSupported(path)) return;
             for (int i = 0; i < _jobs.Count; i++)
                 if (string.Equals(_jobs[i].Path, path, StringComparison.OrdinalIgnoreCase)) return;   // 去重
             _jobs.Add(new AudioJob(path));
@@ -102,8 +123,12 @@ namespace KTV_MV_maker
         private void BtnAdd_Click(object sender, RoutedEventArgs e)
         {
             var dlg = new OpenFileDialog();
-            dlg.Title = "选择要转成 AAC 的音频（可多选）";
-            dlg.Filter = "音频文件 (*.mp3;*.wav;*.flac;*.m4a;*.aac)|*.mp3;*.wav;*.flac;*.m4a;*.aac|MP3 (*.mp3)|*.mp3|所有文件 (*.*)|*.*";
+            dlg.Title = "选择要转成 AAC 的音频 / 视频（可多选）";
+            dlg.Filter = "音频 / 视频 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma;*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.ts;*.webm;*.rmvb)"
+                       + "|*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma;*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.ts;*.webm;*.rmvb"
+                       + "|音频文件 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma)|*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma"
+                       + "|视频文件 (*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.ts;*.webm)|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.ts;*.webm"
+                       + "|所有文件 (*.*)|*.*";
             dlg.Multiselect = true;
             if (dlg.ShowDialog(this) == true) AddPaths(dlg.FileNames);
         }
@@ -144,16 +169,16 @@ namespace KTV_MV_maker
             {
                 if (Directory.Exists(files[i]))
                 {
-                    // 拖进来的文件夹：取里面第一层的音频文件
+                    // 拖进来的文件夹：取里面第一层的音频/视频文件
                     foreach (string f in Directory.GetFiles(files[i]))
-                        if (IsAudio(f)) AddPath(f);
+                        if (IsSupported(f)) AddPath(f);
                 }
                 else AddPath(files[i]);
             }
             lstJobs.Items.Refresh();
             RefreshQueueState();
             int added = _jobs.Count - before;
-            txtStatus.Text = added > 0 ? ("已加入 " + added + " 个文件") : "没有可用的音频文件（支持 mp3/wav/flac/m4a/aac/ogg/wma）";
+            txtStatus.Text = added > 0 ? ("已加入 " + added + " 个文件") : "没有可用的文件（支持 mp3/flac/wav/m4a/aac/ogg/wma，以及 mp4/mkv/mov/avi/wmv/flv/ts/webm 等视频）";
         }
 
         // ---------------- 参数 / 路径 ----------------
@@ -347,12 +372,19 @@ namespace KTV_MV_maker
             Finish(ok, fail, stopped);
         }
 
-        /// <summary>调 ffmpeg 把单个文件转成 AAC（.m4a）；带 -progress 报单文件内的实时进度</summary>
+        /// <summary>调 ffmpeg 把单个文件转成 AAC（.m4a）；视频只取第 1 条音频轨（-map 0:a:0 -vn）</summary>
         private bool ConvertOne(string src, string dst, int bitrate, int fileIndex, int fileTotal, out string err)
         {
             err = "";
             try
             {
+                // 视频里可能根本没有音轨：先探测一下，给一句看得懂的失败原因
+                if (!HasAudioTrack(src))
+                {
+                    err = "没有音频轨道（该" + (IsVideoFile(src) ? "视频" : "文件") + "不含音频流）";
+                    return false;
+                }
+
                 double durMs = ProbeDurationMs(src);
 
                 var psi = new ProcessStartInfo();
@@ -416,6 +448,30 @@ namespace KTV_MV_maker
                 err = ex.Message;
                 return false;
             }
+        }
+
+        /// <summary>ffprobe 检查文件里有没有音频流；探测不到信息时按"有"处理，交给 ffmpeg 报错</summary>
+        private bool HasAudioTrack(string src)
+        {
+            try
+            {
+                string probe = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_ffmpeg), "ffprobe.exe");
+                if (!File.Exists(probe)) return true;
+                var psi = new ProcessStartInfo();
+                psi.FileName = probe;
+                psi.Arguments = "-v error -select_streams a:0 -show_entries stream=index -of csv=p=0 \"" + src + "\"";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                var p = new Process();
+                p.StartInfo = psi;
+                p.Start();
+                string s = p.StandardOutput.ReadToEnd().Trim();
+                p.WaitForExit();
+                return s.Length > 0;
+            }
+            catch { return true; }
         }
 
         /// <summary>ffprobe 取音频时长（毫秒），拿不到返回 0</summary>

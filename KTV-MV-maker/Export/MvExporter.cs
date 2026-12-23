@@ -43,7 +43,7 @@ namespace KTV_MV_maker
         /// <summary>已唱部分颜色（卡拉OK填充，ASS 格式 &amp;H00BBGGRR）</summary>
         public string KaraokeColor = "&H0000C8FF";
         /// <summary>开场标题/词曲信息行颜色（ASS 格式 &amp;H00BBGGRR），与正文歌词分开设置</summary>
-        public string TitleColor = "&H00FFFFFF";
+        public string TitleColor = "&H00FF00FF";
         /// <summary>是否在片头显示歌曲信息行（歌名 / 作词 / 作曲 / 演唱）</summary>
         public bool ShowInfo = true;
         /// <summary>整首歌时间轴偏移（毫秒）：负数=歌词提前、正数=歌词延后；标题/词曲信息行不参与</summary>
@@ -90,6 +90,14 @@ namespace KTV_MV_maker
         public int WatermarkWidthPercent = 18;
         /// <summary>水印不透明度（0-100）</summary>
         public int WatermarkOpacity = 60;
+        /// <summary>水印高度占画面高度的百分比（0 = 按原图宽高比，随宽度自动算）</summary>
+        public int WatermarkHeightPercent = 0;
+        /// <summary>自由位置：true 时按 X/Y 百分比摆放，忽略九宫格</summary>
+        public bool WatermarkFreePosition = false;
+        /// <summary>自由位置横向百分比（0=最左，100=最右；按"可移动范围 W-w"计算）</summary>
+        public int WatermarkXPercent = 100;
+        /// <summary>自由位置纵向百分比（0=最上，100=最下；按"可移动范围 H-h"计算）</summary>
+        public int WatermarkYPercent = 100;
     }
 
     /// <summary>
@@ -219,10 +227,33 @@ namespace KTV_MV_maker
                 if (useWm)
                 {
                     int wmW = Math.Max(16, (int)(tw * Math.Max(5, Math.Min(80, options.WatermarkWidthPercent)) / 100.0));
+                    // 高度：填了百分比就按画面高度算（可与宽度不成比例），没填才回到原图宽高比
+                    int hPct = Math.Max(0, Math.Min(100, options.WatermarkHeightPercent));
+                    string scaleArg;
+                    if (hPct > 0)
+                    {
+                        int wmH = Math.Max(16, (int)(th * hPct / 100.0));
+                        scaleArg = wmW + ":" + wmH;
+                    }
+                    else
+                    {
+                        scaleArg = wmW + ":-1";
+                    }
                     double alpha = Math.Max(0, Math.Min(100, options.WatermarkOpacity)) / 100.0;
-                    chain.Add("[" + wmIdx + ":v]scale=" + wmW + ":-1,format=rgba,colorchannelmixer=aa=" + alpha.ToString("0.00") + "[wm]");
+                    chain.Add("[" + wmIdx + ":v]scale=" + scaleArg + ",format=rgba,colorchannelmixer=aa=" + alpha.ToString("0.00", CultureInfo.InvariantCulture) + "[wm]");
                     string x, y;
-                    WatermarkOverlayXY(options.WatermarkPosition, out x, out y);
+                    if (options.WatermarkFreePosition)
+                    {
+                        // 自由位置：百分比换算成"可移动范围"内的表达式，保证水印不会被推出画面
+                        int xp = Math.Max(0, Math.Min(100, options.WatermarkXPercent));
+                        int yp = Math.Max(0, Math.Min(100, options.WatermarkYPercent));
+                        x = "(W-w)*" + ((double)xp / 100.0).ToString("0.###", CultureInfo.InvariantCulture);
+                        y = "(H-h)*" + ((double)yp / 100.0).ToString("0.###", CultureInfo.InvariantCulture);
+                    }
+                    else
+                    {
+                        WatermarkOverlayXY(options.WatermarkPosition, out x, out y);
+                    }
                     chain.Add("[" + cur + "][wm]overlay=" + x + ":" + y + "[w1]");
                     cur = "w1";
                 }

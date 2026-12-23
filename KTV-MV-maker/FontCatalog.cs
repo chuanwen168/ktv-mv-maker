@@ -92,7 +92,11 @@ namespace KTV_MV_maker
 
                 string family = null;
                 if (!string.IsNullOrEmpty(file)) family = ReadFontFamilyName(file);   // nameID 1（platform 3）
-                if (string.IsNullOrEmpty(family)) family = regName;                   // 解析不了就退回注册名
+                // ttc / 解析不了时用 WPF 读第一个 face 的族名，别退回注册名：
+                // 注册名常是 "Microsoft YaHei & Microsoft YaHei UI (TrueType)" 这种多 face 拼接，
+                // libass 按这个名字一个都匹配不上，会静默回落成默认字体（"换了本地字体没反应"）
+                if (string.IsNullOrEmpty(family) && !string.IsNullOrEmpty(file)) family = WpfFamilyName(file);
+                if (string.IsNullOrEmpty(family)) family = regName;                   // 最后才退回注册名
 
                 if (string.IsNullOrEmpty(family) || !seenName.Add(family)) continue;
 
@@ -183,6 +187,10 @@ namespace KTV_MV_maker
                 name = name.Substring(0, name.Length - "(OpenType)".Length).Trim();
             int p = name.IndexOf(" (", StringComparison.Ordinal);
             if (p > 0) name = name.Substring(0, p).Trim();
+            // ttc 的注册名会把多个 face 拼起来（"Microsoft YaHei & Microsoft YaHei UI"），
+            // 截到第一个，跟字体内部族名对齐，显示和匹配都正常
+            int amp = name.IndexOf(" & ", StringComparison.Ordinal);
+            if (amp > 0) name = name.Substring(0, amp).Trim();
             return name;
         }
 
@@ -300,13 +308,24 @@ namespace KTV_MV_maker
                 byte[] head = ReadRange(path, 0, 12);
                 if (head == null || head.Length < 12) return null;
 
+                long baseOff = 0;                              // 常规 ttf 从 0 开始；ttc 从第一个 face 的偏移开始
                 uint tag = ((uint)head[0] << 24) | ((uint)head[1] << 16) | ((uint)head[2] << 8) | head[3];
-                if (tag == 0x74746366u) return null;          // 'ttcf' 字体集合：交给 WPF 兜底
+                if (tag == 0x74746366u)                        // 'ttcf' 字体集合（msyh.ttc / simsun.ttc 等）
+                {
+                    uint numFonts = (uint)Math.Max(0, (int)U32(head, 8));
+                    if (numFonts < 1 || numFonts > 64) return null;
+                    byte[] first = ReadRange(path, 12, 4);     // 第一个 face 在文件里的偏移
+                    if (first == null || first.Length < 4) return null;
+                    baseOff = (long)(uint)Math.Max(0, (int)U32(first, 0));
+                    head = ReadRange(path, baseOff, 12);
+                    if (head == null || head.Length < 12) return null;
+                    tag = ((uint)head[0] << 24) | ((uint)head[1] << 16) | ((uint)head[2] << 8) | head[3];
+                }
 
                 int numTables = U16(head, 4);
                 if (numTables <= 0 || numTables > 512) return null;
 
-                byte[] dir = ReadRange(path, 12, numTables * 16);
+                byte[] dir = ReadRange(path, baseOff + 12, numTables * 16);
                 if (dir == null) return null;
 
                 long nameOff = -1;
@@ -505,6 +524,70 @@ namespace KTV_MV_maker
                 error = ex.Message;
                 return false;
             }
+        }
+    }
+
+    /// <summary>
+    /// 把字体加载到「当前进程」（GDI 私有字体 FR_PRIVATE）：只有本程序看得到，
+    /// 不复制到系统字体目录、不写注册表、不需要管理员权限，进程退出即自动失效。
+    ///
+    /// 用途：内嵌预览走 libvlc 的 libass。实测它的字体后端是 "directwrite (with GDI)"，
+    /// 系统字体集合里没有 fonts 目录里的 ttf，但只要私有加载过，libass 的
+    /// fontselect 就能直接命中（日志从回落 Arial 变成 (zcool-gdh, 400, 0) -> zcool-gdh）。
+    /// 所以 fonts 目录字体不用「装到本机」也能在预览里看到。
+    /// </summary>
+    public static class FontPrivateLoad
+    {
+        private const uint FR_PRIVATE = 0x10;
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int AddFontResourceEx(string lpszFilename, uint fl, IntPtr pdv);
+
+        private static readonly object _lock = new object();
+        private static readonly HashSet<string> _loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>加载单个字体文件到本进程；已加载过直接返回 true</summary>
+        public static bool EnsureLoaded(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string key;
+            try { if (!File.Exists(path)) return false; key = Path.GetFullPath(path); }
+            catch { return false; }
+
+            lock (_lock)
+            {
+                if (_loaded.Contains(key)) return true;
+                _loaded.Add(key);                       // 先记账，失败也不反复重试
+                try
+                {
+                    return AddFontResourceEx(key, FR_PRIVATE, IntPtr.Zero) > 0;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>把目录下的 ttf/otf 全部私有加载（fonts\ 目录用一次就够了）</summary>
+        public static int EnsureLoadedDir(string dir)
+        {
+            int ok = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+                List<string> all = new List<string>();
+                all.AddRange(Directory.GetFiles(dir, "*.ttf"));
+                all.AddRange(Directory.GetFiles(dir, "*.otf"));
+                all.AddRange(Directory.GetFiles(dir, "*.TTF"));
+                all.AddRange(Directory.GetFiles(dir, "*.OTF"));
+                foreach (string f in all)
+                {
+                    if (EnsureLoaded(f)) ok++;
+                }
+            }
+            catch { }
+            return ok;
         }
     }
 }

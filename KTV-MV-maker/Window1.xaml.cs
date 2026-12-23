@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -48,18 +49,30 @@ namespace KTV_MV_maker
         private string _wmImagePath;            // 当前水印图片路径（避免重复解码）
         private string _wmFramePath;            // 当前预览底图文件
         private int _wmOutWidth;                // 导出画面宽度（水印边距换算用）
+        private int _wmXPercent = 100;          // 自由位置：横向百分比（0 左 / 100 右）
+        private int _wmYPercent = 100;          // 自由位置：纵向百分比（0 上 / 100 下）
+        private bool _wmXYTouched;              // 用户是否手动调过 X / Y（决定勾「自由位置」时是否沿用九宫格）
+        private bool _wmDragging;               // 是否正在拖动水印
+        private Point _wmGrabOffset;            // 拖动起点相对水印左上角的偏移
+        private WmPreviewWindow _wmBig;         // 水印放大预览窗（点小预览弹出）
+        private bool _wmBigDragging;            // 是否正在放大窗里拖动水印
+        private Point _wmBigGrab;               // 放大窗拖动起点偏移
 
         // 歌词自定义样式（默认：未唱白色、已唱金色）
         private System.Drawing.Color _textColor = System.Drawing.Color.White;
         private System.Drawing.Color _karaokeColor = System.Drawing.Color.FromArgb(0xFF, 0xB8, 0x00);
         // 开唱倒计时图案颜色（默认青蓝，独立于未唱/已唱色）
         private System.Drawing.Color _countdownColor = System.Drawing.Color.FromArgb(0x00, 0xA8, 0xFF);
-        // 开场标题/词曲信息行颜色（默认白色，独立于正文歌词）
-        private System.Drawing.Color _titleColor = System.Drawing.Color.White;
+        // 开场标题/词曲信息行颜色（默认洋红，独立于正文歌词）
+        private System.Drawing.Color _titleColor = System.Drawing.Color.FromArgb(0xFF, 0x00, 0xFF);
         /// <summary>歌词列表焦点由程序同步时置 true，避免触发"点击跳转"</summary>
         private bool _lyricListSync;
         /// <summary>正在加载视频预览（防止连续点击重复创建播放器导致卡死）</summary>
         private bool _playBusy;
+        /// <summary>空格键节流用（Stopwatch 不会像 TickCount 那样溢出）</summary>
+        private readonly Stopwatch _spaceWatch = Stopwatch.StartNew();
+        /// <summary>上次空格切换时的毫秒数；-1000 保证第一次一定能触发</summary>
+        private long _lastSpaceToggleMs = -1000;
         // 视频探测结果缓存（ffprobe 每次都启动进程，连续点播放会卡死界面，这里只探一次）
         private string _probePath;
         private int _probeW, _probeH;
@@ -80,10 +93,12 @@ namespace KTV_MV_maker
         /// <summary>伴奏分离窗口（非模态）</summary>
         private SeparateWindow _sepWin;
         private MixTrackWindow _mixWin;
+        private LoudnormWindow _loudWin;          // 音量归一化窗口（独立功能，不进队列）
         /// <summary>一键制作窗口（非模态）</summary>
 
         private TaskQueueWindow _queueWin;        // 字幕队列窗口
         private TaskQueueWindow _oneClickQueueWin; // 一键制作队列窗口
+        private TaskQueueWindow _sepQueueWin;      // 伴奏分离队列窗口
 
         /// <summary>
         /// 整套换色：色板集中在 ThemePalette（主窗/批量窗/音频转码窗共用），
@@ -111,10 +126,33 @@ namespace KTV_MV_maker
             txtLog.Text = _lightTheme ? "已切换到浅色主题" : "已切换到深色主题";
         }
 
+        /// <summary>顶栏窄的时候逐级收缩品牌区，给右侧按钮让位置（按钮文字不允许被裁）</summary>
+        private void UpdateHeaderBrand()
+        {
+            if (panelBrand == null) return;
+            double w = ActualWidth > 0 ? ActualWidth : Width;
+            if (txtBrandSub != null) txtBrandSub.Visibility = w >= 1210 ? Visibility.Visible : Visibility.Collapsed;
+            if (bdVersion != null) bdVersion.Visibility = w >= 1090 ? Visibility.Visible : Visibility.Collapsed;
+            panelBrand.Visibility = w >= 1010 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
         public Window1()
         {
             InitializeComponent();
             ApplyTheme(ThemePalette.LoadPref());   // 启动时恢复上次的深/浅主题
+
+            // 屏幕比默认窗口小时自动收一收，别让顶栏右侧那排按钮跑到屏幕外面去
+            try
+            {
+                System.Windows.Rect wa = SystemParameters.WorkArea;
+                if (Width > wa.Width - 16) Width = Math.Max(MinWidth, wa.Width - 16);
+                if (Height > wa.Height - 16) Height = Math.Max(MinHeight, wa.Height - 16);
+            }
+            catch { }
+
+            // 顶栏窄了先收标题（副标题 → 版本号 → 整块），保证右边那排按钮一个字都不缺
+            this.SizeChanged += delegate { UpdateHeaderBrand(); };
+            UpdateHeaderBrand();
 
             _timer = new DispatcherTimer();
             _timer.Interval = TimeSpan.FromMilliseconds(80);
@@ -150,6 +188,9 @@ namespace KTV_MV_maker
             UpdateEffectHint();
             ChkInfo_CheckedChanged(null, null);   // 片头信息开关初始状态（关闭时标题颜色按钮禁用）
             LoadFonts();                          // 字体下拉：fonts 目录里有几个列几个
+            // 样式预设：扫 presets 目录，并把上次用的那套套上（没有就保持默认样式）
+            ReloadPresets(AppPrefs.Get("style.preset", ""));
+            if (SelectedPreset() != null) ApplyPreset(SelectedPreset());
             ChkWatermark_Checked(null, null);
             ChkSoftSub_Checked(null, null);
         }
@@ -181,6 +222,12 @@ namespace KTV_MV_maker
             if (cmbFont == null) return;
             string keep = _selectedFont == null ? null : _selectedFont.FilePath;
             _fontEntries = FontCatalog.Scan(AppPaths.Combine("fonts"));
+            // 扫到的字体文件私有加载进本进程：预览（libvlc/libass）就能直接用，不需要装到本机
+            for (int i = 0; i < _fontEntries.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(_fontEntries[i].FilePath))
+                    FontPrivateLoad.EnsureLoaded(_fontEntries[i].FilePath);
+            }
             cmbFont.Items.Clear();
             int sel = 0;
             for (int i = 0; i < _fontEntries.Count; i++)
@@ -280,10 +327,16 @@ namespace KTV_MV_maker
             if (txtTitleFontVal != null) txtTitleFontVal.Text = (int)sldTitleFont.Value + " px";
         }
 
-        /// <summary>歌名字号（永远单独设置，不再跟随正文字号）</summary>
+        /// <summary>歌名字号（单独设置，默认 95）</summary>
         private int ReadTitleFontSize()
         {
-            return Math.Max(24, Math.Min(240, (int)(sldTitleFont == null ? 90 : sldTitleFont.Value)));
+            return Math.Max(24, Math.Min(240, (int)(sldTitleFont == null ? 95 : sldTitleFont.Value)));
+        }
+
+        /// <summary>歌名实际颜色（独立设置，默认白）</summary>
+        private System.Drawing.Color ReadTitleColor()
+        {
+            return _titleColor;
         }
 
         /// <summary>片头整块高低（底边占画面高度的比例）</summary>
@@ -345,6 +398,7 @@ namespace KTV_MV_maker
                 FontEntry direct = FontCatalog.MakeEntry(src);
                 if (direct != null)
                 {
+                    FontPrivateLoad.EnsureLoaded(src);   // 私有加载：不复制到系统目录，预览也能用
                     _selectedFont = direct;
                     cmbFont.Items.Add(direct);
                     cmbFont.SelectedItem = direct;
@@ -353,7 +407,10 @@ namespace KTV_MV_maker
             }
             _selectedFont = FontCatalog.MakeEntry(Path.Combine(AppPaths.Combine("fonts"), Path.GetFileName(src)));
             LoadFonts();
-            txtStatus.Text = "字体已导入：" + Path.GetFileName(src);
+            // 正在预览时换字体要重启播放器才看得到（libvlc 不支持中途换字幕源）
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+            txtStatus.Text = "字体已导入：" + Path.GetFileName(src) + "（已直接加载，预览和导出都能用，不用装到本机）";
         }
 
         /// <summary>
@@ -413,7 +470,7 @@ namespace KTV_MV_maker
             {
                 if (fe == null) txtStatus.Text = "字幕字体：程序自带（阿里巴巴普惠体 3.0）";
                 else if (fe.IsSystem) txtStatus.Text = "字幕字体：" + fe.FamilyName + "（本机已装字体，预览与导出一致）";
-                else txtStatus.Text = "字幕字体：" + fe.FamilyName + "（fonts 目录字体文件：导出用它，预览要生效请点「装到本机」）";
+                else txtStatus.Text = "字幕字体：" + fe.FamilyName + "（fonts 目录字体文件：预览已直接加载，导出也用它，无需安装）";
             }
             if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
                 RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
@@ -547,7 +604,8 @@ namespace KTV_MV_maker
 
         /// <summary>
         /// 把水印叠到预览画面上：算法与 ffmpeg overlay 对齐
-        /// （宽 = 画面宽度 × 宽%；边距 = 导出时的 24px 按输出宽度折算；不透明度直接映射）。
+        /// （宽 = 画面宽度 × 宽%，高 = 画面高度 × 高%（留空则按原图宽高比）；
+        ///   位置 = 九宫格，或「自由位置」下的 X/Y 百分比；不透明度直接映射）。
         /// </summary>
         private void UpdateWmOverlay()
         {
@@ -557,35 +615,308 @@ namespace KTV_MV_maker
             if (!on || path.Length == 0 || !File.Exists(path))
             {
                 imgWmOverlay.Visibility = Visibility.Collapsed;
+                UpdateWmBigPreview();
                 return;
             }
             if (imgWmOverlay.Source == null) { LoadWatermarkPreview(path); return; }
 
+            double boxW = wmPreviewHost.ActualWidth;
+            double boxH = wmPreviewHost.ActualHeight;
+            if (boxW <= 1) boxW = 234;
+            if (boxH <= 1) boxH = 132;
+            LayoutWmOverlay(imgWmOverlay, boxW, boxH);
+            imgWmOverlay.Visibility = Visibility.Visible;
+            UpdateWmBigPreview();   // 放大窗开着时一起跟着变
+        }
+
+        /// <summary>
+        /// 按给定预览区尺寸摆一张水印图（小预览和放大预览共用同一套换算，两边看到的一致）：
+        /// 宽 = 区域宽 × 宽%，高 = 区域高 × 高%（留空则按原图宽高比）；
+        /// 位置 = 九宫格，或「自由位置」的 X/Y 百分比；不透明度直接映射。
+        /// </summary>
+        private void LayoutWmOverlay(Image target, double boxW, double boxH)
+        {
+            if (target == null || boxW <= 0 || boxH <= 0) return;
+
             // 水印宽度按百分比缩放（导出的 5%~80% 限制保持一致）
             int pct = ParseIntRange(txtWmWidth == null ? "" : txtWmWidth.Text, 18, 5, 80);
-            double boxW = wmPreviewHost.ActualWidth;
-            if (boxW <= 1) boxW = 234;
             double w = boxW * pct / 100.0;
             if (w < 6) w = 6;
-            imgWmOverlay.Width = w;
-            imgWmOverlay.Height = (_wmImageAspect > 0 ? w * _wmImageAspect : w * 0.5);
+            if (w > boxW) w = boxW;
 
-            imgWmOverlay.Opacity = ParseIntRange(txtWmAlpha == null ? "" : txtWmAlpha.Text, 60, 0, 100) / 100.0;
+            // 高度：填了百分比就按画面高度算（可与宽度不成比例），留空则按原图宽高比
+            int hPct = ReadWmHeightPercent();
+            double h;
+            if (hPct > 0) h = boxH * hPct / 100.0;
+            else h = w * (_wmImageAspect > 0 ? _wmImageAspect : 0.5);
+            if (h < 6) h = 6;
+            if (h > boxH) h = boxH;
 
-            // 九宫格：0-2 上排、3-5 中排、6-8 下排；每排左/中/右
+            target.Width = w;
+            target.Height = h;
+            target.Opacity = ParseIntRange(txtWmAlpha == null ? "" : txtWmAlpha.Text, 60, 0, 100) / 100.0;
+
+            if (chkWmFree != null && chkWmFree.IsChecked == true)
+            {
+                // 自由位置：X/Y 百分比铺在"可移动范围"里，跟导出的 (W-w)*x% / (H-h)*y% 一致
+                _wmXPercent = ParseIntRange(txtWmX == null ? "" : txtWmX.Text, 100, 0, 100);
+                _wmYPercent = ParseIntRange(txtWmY == null ? "" : txtWmY.Text, 100, 0, 100);
+                if (!_wmDragging && !_wmBigDragging) SyncWmXYText();
+                double availW = Math.Max(0, boxW - w);
+                double availH = Math.Max(0, boxH - h);
+                target.HorizontalAlignment = HorizontalAlignment.Left;
+                target.VerticalAlignment = VerticalAlignment.Top;
+                target.Margin = new Thickness(availW * _wmXPercent / 100.0, availH * _wmYPercent / 100.0, 0, 0);
+            }
+            else
+            {
+                // 九宫格：0-2 上排、3-5 中排、6-8 下排；每排左/中/右
+                int idx = cmbWmPos == null ? 8 : Math.Max(0, Math.Min(8, cmbWmPos.SelectedIndex));
+                double m = boxW * WmMarginRatio();
+                target.HorizontalAlignment = (idx % 3 == 0) ? HorizontalAlignment.Left
+                                               : (idx % 3 == 1) ? HorizontalAlignment.Center
+                                                                : HorizontalAlignment.Right;
+                target.VerticalAlignment = (idx < 3) ? VerticalAlignment.Top
+                                              : (idx < 6) ? VerticalAlignment.Center
+                                                          : VerticalAlignment.Bottom;
+                target.Margin = new Thickness((idx % 3 == 0) ? m : 0,
+                                              (idx < 3) ? m : 0,
+                                              (idx % 3 == 2) ? m : 0,
+                                              (idx >= 6) ? m : 0);
+            }
+        }
+
+        /// <summary>高度百分比：留空 / 0 = 按原图宽高比（返回 0）</summary>
+        private int ReadWmHeightPercent()
+        {
+            string t = txtWmHeight == null ? "" : txtWmHeight.Text.Trim();
+            if (t.Length == 0) return 0;
+            int v;
+            if (!int.TryParse(t, out v)) return 0;
+            if (v <= 0) return 0;
+            return Math.Min(100, v);
+        }
+
+        /// <summary>把内部记录的自由位置写回 X / Y 输入框（拖动时用，避免反复解析文本抖动）</summary>
+        private void SyncWmXYText()
+        {
+            if (txtWmX != null && txtWmX.Text.Trim() != _wmXPercent.ToString())
+                txtWmX.Text = _wmXPercent.ToString();
+            if (txtWmY != null && txtWmY.Text.Trim() != _wmYPercent.ToString())
+                txtWmY.Text = _wmYPercent.ToString();
+        }
+
+        /// <summary>在预览里按下水印：开始拖动（自动切到自由位置）</summary>
+        private void WmOverlay_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (chkWmFree == null || chkWatermark == null || chkWatermark.IsChecked != true) return;
+            // 从九宫格切到自由位置时，先把当前位置换算成百分比，水印不会跳
+            if (chkWmFree.IsChecked != true)
+            {
+                CaptureFreePercentFromGrid();
+                chkWmFree.IsChecked = true;   // 触发 WmParam_Changed → 重排
+            }
+            Point p = e.GetPosition(wmPreviewHost);
+            _wmGrabOffset = new Point(p.X - imgWmOverlay.Margin.Left, p.Y - imgWmOverlay.Margin.Top);
+            _wmDragging = true;
+            _wmXYTouched = true;
+            imgWmOverlay.CaptureMouse();
+            e.Handled = true;
+        }
+
+        /// <summary>拖动中：把水印限制在预览画面内，并把位置换算成 X / Y 百分比</summary>
+        private void WmHost_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_wmDragging || imgWmOverlay == null || wmPreviewHost == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                EndWmDrag();
+                return;
+            }
+            DragWm(wmPreviewHost, imgWmOverlay, e.GetPosition(wmPreviewHost), _wmGrabOffset);
+            e.Handled = true;
+        }
+
+        /// <summary>
+        /// 拖动水印的公共算法（小预览和放大窗共用）：
+        /// 位置卡在区域内，换成 X / Y 百分比写回输入框，另一个预览跟着百分比同步。
+        /// </summary>
+        private void DragWm(FrameworkElement host, Image target, Point p, Point grab)
+        {
+            if (host == null || target == null) return;
+            double boxW = host.ActualWidth;
+            double boxH = host.ActualHeight;
+            double w = target.Width > 0 ? target.Width : 0;
+            double h = target.Height > 0 ? target.Height : 0;
+            double availW = Math.Max(0, boxW - w);
+            double availH = Math.Max(0, boxH - h);
+
+            double left = p.X - grab.X;
+            double top = p.Y - grab.Y;
+            if (left < 0) left = 0;
+            if (left > availW) left = availW;
+            if (top < 0) top = 0;
+            if (top > availH) top = availH;
+
+            _wmXPercent = availW > 0.5 ? (int)Math.Round(left / availW * 100.0) : 100;
+            _wmYPercent = availH > 0.5 ? (int)Math.Round(top / availH * 100.0) : 100;
+            if (_wmXPercent < 0) _wmXPercent = 0; else if (_wmXPercent > 100) _wmXPercent = 100;
+            if (_wmYPercent < 0) _wmYPercent = 0; else if (_wmYPercent > 100) _wmYPercent = 100;
+
+            // 正在拖的这张按像素走（手感细腻），另一张按百分比跟随
+            target.Margin = new Thickness(left, top, 0, 0);
+            SyncWmXYText();
+            if (target == imgWmOverlay) UpdateWmBigPreview();
+            else UpdateWmOverlay();
+        }
+
+        /// <summary>松开鼠标：结束拖动；没拖动就是单击小预览 → 放大显示</summary>
+        private void WmHost_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_wmDragging)
+            {
+                EndWmDrag();
+                return;
+            }
+            OpenWmBigPreview();
+        }
+
+        private void EndWmDrag()
+        {
+            if (!_wmDragging) return;
+            _wmDragging = false;
+            if (imgWmOverlay != null && imgWmOverlay.IsMouseCaptured) imgWmOverlay.ReleaseMouseCapture();
+            UpdateWmOverlay();
+        }
+
+        // ---------------- 水印放大预览：点小预览弹出，里面也能拖 ----------------
+
+        /// <summary>打开（或激活）水印放大预览窗，尺寸按屏幕大小取 16:9 大图</summary>
+        private void OpenWmBigPreview()
+        {
+            if (_wmBig != null) { _wmBig.Activate(); return; }
+            if (chkWatermark == null || chkWatermark.IsChecked != true) return;   // 没开水印不用放大
+
+            double sw = SystemParameters.WorkArea.Width;
+            double sh = SystemParameters.WorkArea.Height;
+            double h = sh * 0.72;
+            double w = h * 16.0 / 9.0;
+            if (w > sw * 0.86) { w = sw * 0.86; h = w * 9.0 / 16.0; }
+            if (w < 520) w = 520;
+            if (h < 320) h = 320;
+
+            WmPreviewWindow win = new WmPreviewWindow(this, w, h);
+            win.ImgOverlay.MouseLeftButtonDown += WmBig_Overlay_MouseLeftButtonDown;
+            win.Host.MouseMove += WmBig_MouseMove;
+            win.Host.MouseLeftButtonUp += WmBig_MouseLeftButtonUp;
+            win.Host.SizeChanged += WmBig_SizeChanged;
+            win.Closed += WmBig_Closed;
+            _wmBig = win;
+
+            UpdateWmBigPreview();
+            win.Show();
+            win.Activate();
+        }
+
+        private void WmBig_Closed(object sender, EventArgs e)
+        {
+            _wmBigDragging = false;
+            _wmBig = null;
+        }
+
+        /// <summary>放大窗尺寸变了（用户拉伸）→ 按新尺寸重摆水印</summary>
+        private void WmBig_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            UpdateWmBigPreview();
+        }
+
+        /// <summary>把当前底图与水印同步到放大窗（开关、宽高、位置、不透明度变了都走这里）</summary>
+        private void UpdateWmBigPreview()
+        {
+            if (_wmBig == null) return;
+            try
+            {
+                if (imgWmFrame != null) _wmBig.ImgFrame.Source = imgWmFrame.Source;
+
+                bool on = chkWatermark != null && chkWatermark.IsChecked == true;
+                string path = txtWatermark == null ? "" : txtWatermark.Text.Trim();
+                bool hasWm = on && imgWmOverlay != null && imgWmOverlay.Source != null
+                             && path.Length > 0 && File.Exists(path);
+                if (!hasWm)
+                {
+                    _wmBig.ImgOverlay.Visibility = Visibility.Collapsed;
+                    _wmBig.Tip.Visibility = (imgWmFrame != null && imgWmFrame.Source != null)
+                        ? Visibility.Collapsed : Visibility.Visible;
+                    return;
+                }
+
+                _wmBig.ImgOverlay.Source = imgWmOverlay.Source;
+                double boxW = _wmBig.Host.ActualWidth;
+                double boxH = _wmBig.Host.ActualHeight;
+                if (boxW <= 1 || boxH <= 1) return;   // 还没布局完，SizeChanged 会再调
+                LayoutWmOverlay(_wmBig.ImgOverlay, boxW, boxH);
+                _wmBig.ImgOverlay.Visibility = Visibility.Visible;
+                _wmBig.Tip.Visibility = Visibility.Collapsed;
+            }
+            catch { }
+        }
+
+        /// <summary>放大窗里按下水印：开始拖动（与九宫格互斥，自动切自由位置）</summary>
+        private void WmBig_Overlay_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_wmBig == null) return;
+            if (chkWatermark == null || chkWatermark.IsChecked != true) return;
+            if (chkWmFree != null && chkWmFree.IsChecked != true)
+            {
+                CaptureFreePercentFromGrid();
+                chkWmFree.IsChecked = true;
+            }
+            Point p = e.GetPosition(_wmBig.Host);
+            _wmBigGrab = new Point(p.X - _wmBig.ImgOverlay.Margin.Left, p.Y - _wmBig.ImgOverlay.Margin.Top);
+            _wmBigDragging = true;
+            _wmXYTouched = true;
+            _wmBig.ImgOverlay.CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void WmBig_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_wmBigDragging || _wmBig == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                EndWmBigDrag();
+                return;
+            }
+            DragWm(_wmBig.Host, _wmBig.ImgOverlay, e.GetPosition(_wmBig.Host), _wmBigGrab);
+            e.Handled = true;
+        }
+
+        private void WmBig_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            EndWmBigDrag();
+        }
+
+        private void EndWmBigDrag()
+        {
+            if (!_wmBigDragging) return;
+            _wmBigDragging = false;
+            if (_wmBig != null && _wmBig.ImgOverlay.IsMouseCaptured) _wmBig.ImgOverlay.ReleaseMouseCapture();
+            UpdateWmOverlay();
+        }
+
+        /// <summary>按九宫格当前摆放位置，反算出 X / Y 百分比（切到自由位置时衔接用）</summary>
+        private void CaptureFreePercentFromGrid()
+        {
             int idx = cmbWmPos == null ? 8 : Math.Max(0, Math.Min(8, cmbWmPos.SelectedIndex));
-            double m = boxW * WmMarginRatio();
-            imgWmOverlay.HorizontalAlignment = (idx % 3 == 0) ? HorizontalAlignment.Left
-                                             : (idx % 3 == 1) ? HorizontalAlignment.Center
-                                                              : HorizontalAlignment.Right;
-            imgWmOverlay.VerticalAlignment = (idx < 3) ? VerticalAlignment.Top
-                                            : (idx < 6) ? VerticalAlignment.Center
-                                                        : VerticalAlignment.Bottom;
-            imgWmOverlay.Margin = new Thickness((idx % 3 == 0) ? m : 0,
-                                                (idx < 3) ? m : 0,
-                                                (idx % 3 == 2) ? m : 0,
-                                                (idx >= 6) ? m : 0);
-            imgWmOverlay.Visibility = Visibility.Visible;
+            _wmXPercent = (idx % 3 == 0) ? 0 : (idx % 3 == 1) ? 50 : 100;
+            _wmYPercent = (idx < 3) ? 0 : (idx < 6) ? 50 : 100;
+            SyncWmXYText();
+        }
+
+        /// <summary>预览区尺寸变化（窗口缩放）→ 水印重新按百分比摆放</summary>
+        private void WmHost_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            UpdateWmOverlay();
         }
 
         /// <summary>导出时水印边距是画面宽度上的 24px；预览按同样的比例折算，位置看起来才一致</summary>
@@ -602,10 +933,36 @@ namespace KTV_MV_maker
             return 24.0 / tw;
         }
 
-        /// <summary>位置/宽度/不透明度改了 → 预览立刻重排（不重新抓帧）</summary>
+        /// <summary>位置/宽度/高度/不透明度改了 → 预览立刻重排（不重新抓帧）</summary>
         private void WmParam_Changed(object sender, RoutedEventArgs e)
         {
+            bool on = chkWatermark != null && chkWatermark.IsChecked == true;
+            bool free = on && chkWmFree != null && chkWmFree.IsChecked == true;
+            if (txtWmX != null) txtWmX.IsEnabled = free;
+            if (txtWmY != null) txtWmY.IsEnabled = free;
+            if (cmbWmPos != null) cmbWmPos.IsEnabled = on && !free;
             UpdateWmOverlay();
+        }
+
+        /// <summary>勾上「自由位置」：还没手动调过就按当前九宫格位置衔接，水印不跳</summary>
+        private void ChkWmFree_Checked(object sender, RoutedEventArgs e)
+        {
+            if (!_wmXYTouched) CaptureFreePercentFromGrid();
+            WmParam_Changed(sender, e);
+        }
+
+        /// <summary>取消「自由位置」：回到九宫格，之后重新勾选时按九宫格位置重新衔接</summary>
+        private void ChkWmFree_Unchecked(object sender, RoutedEventArgs e)
+        {
+            _wmXYTouched = false;
+            WmParam_Changed(sender, e);
+        }
+
+        /// <summary>手动改了 X / Y：记住用户的选择，之后勾「自由位置」不再用九宫格覆盖</summary>
+        private void WmXY_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+        {
+            _wmXYTouched = true;
+            WmParam_Changed(sender, e);
         }
 
         /// <summary>「取当前画面」：按当前播放位置重新抓一帧当预览底图</summary>
@@ -708,7 +1065,13 @@ namespace KTV_MV_maker
             if (txtWatermark != null) txtWatermark.IsEnabled = on;
             if (cmbWmPos != null) cmbWmPos.IsEnabled = on;
             if (txtWmWidth != null) txtWmWidth.IsEnabled = on;
+            if (txtWmHeight != null) txtWmHeight.IsEnabled = on;
             if (txtWmAlpha != null) txtWmAlpha.IsEnabled = on;
+            if (chkWmFree != null) chkWmFree.IsEnabled = on;
+            bool free = on && chkWmFree != null && chkWmFree.IsChecked == true;
+            if (txtWmX != null) txtWmX.IsEnabled = free;
+            if (txtWmY != null) txtWmY.IsEnabled = free;
+            if (cmbWmPos != null) cmbWmPos.IsEnabled = on && !free;   // 自由位置时九宫格不参与
             if (on && imgWmFrame != null && imgWmFrame.Source == null) RefreshWmFrame();
             UpdateWmOverlay();
         }
@@ -731,7 +1094,7 @@ namespace KTV_MV_maker
             }
         }
 
-        /// <summary>打开「音频转码」窗口：MP3 → AAC（多文件排队，非模态，不挡主界面）</summary>
+        /// <summary>打开「音频转码」窗口：音频/视频 → AAC（视频取第 1 条音轨；多文件排队，非模态，不挡主界面）</summary>
         private void BtnAudio_Click(object sender, RoutedEventArgs e)
         {
             if (_audioWin != null)
@@ -765,6 +1128,21 @@ namespace KTV_MV_maker
             _mixWin.Show();
         }
 
+        /// <summary>打开「音量归一化」窗口：独立批量处理，和三个队列毫无关系</summary>
+        private void BtnLoudnorm_Click(object sender, RoutedEventArgs e)
+        {
+            if (_loudWin != null)
+            {
+                _loudWin.Activate();
+                return;
+            }
+            _loudWin = new LoudnormWindow(txtFfmpeg.Text.Trim());
+            _loudWin.Owner = this;
+            _loudWin.Closed += delegate { _loudWin = null; };
+            _loudWin.Show();
+        }
+
+        /// <summary>打开「伴奏分离」窗口：本地离线拆人声 / 伴奏，加入分离队列后出双音轨视频</summary>
         private void BtnSeparate_Click(object sender, RoutedEventArgs e)
         {
             if (_sepWin != null)
@@ -776,10 +1154,10 @@ namespace KTV_MV_maker
             _sepWin.Owner = this;
             _sepWin.Closed += delegate { _sepWin = null; };
 
-            // 分离出的"伴奏版视频"可以直接载入预览
-            _sepWin.SetLoadVideoCallback(delegate(string path) { LoadVideoFromOutside(path); });
+            // 「打开分离队列」由主窗口统一打开，保证只有一个队列窗口实例
+            _sepWin.SetQueueOpenCallback(delegate { OpenQueueWindow(TaskKind.Separation); });
 
-            // 当前已有视频时，默认把它填进去
+            // 当前已有视频时，默认把它加进待分离列表
             string cur = txtVideo == null ? "" : txtVideo.Text.Trim();
             if (!string.IsNullOrEmpty(cur) && File.Exists(cur)) _sepWin.SetInputFile(cur);
 
@@ -789,7 +1167,7 @@ namespace KTV_MV_maker
         /// <summary>打开「一键制作队列」窗口（里面可以批量添加视频）</summary>
         private void BtnOneClick_Click(object sender, RoutedEventArgs e)
         {
-            OpenQueueWindow(true);
+            OpenQueueWindow(TaskKind.OneClick);
         }
 
         /// <summary>加入「一键制作」队列：分离伴奏 → 伴奏转 AAC → 烧双排歌词 → 双音轨封装（1 原唱 / 2 伴奏）</summary>
@@ -803,11 +1181,6 @@ namespace KTV_MV_maker
             if (_lyrics == null || _lyrics.Lines.Count == 0)
             {
                 MessageBox.Show(this, "请先加载歌词文件（一键制作要烧双排歌词）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-            if (string.IsNullOrEmpty(txtOut.Text))
-            {
-                MessageBox.Show(this, "请设置输出文件路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             string reason;
@@ -829,14 +1202,17 @@ namespace KTV_MV_maker
                 return;
             }
 
-            string outPath = Path.ChangeExtension(txtOut.Text.Trim(), ".mp4");
+            // 一键制作固定命名：源文件名 + _双排字幕_双音轨（输出目录沿用「输出文件」所在的目录）
+            string outDir = "";
+            try { if (!string.IsNullOrEmpty(txtOut.Text.Trim())) outDir = Path.GetDirectoryName(txtOut.Text.Trim()); }
+            catch { }
+            string outPath = BuildQueueOutPath(txtVideo.Text.Trim(), "_双排字幕_双音轨", ".mp4", outDir);
 
             // 参数已在编辑面板调好 → 这里只确认分离模型 + 伴奏码率
             var dlg = new OneClickConfirmWindow(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, "", 128);
             dlg.Owner = this;
             if (dlg.ShowDialog() != true) return;
 
-            txtOut.Text = outPath;
             if (File.Exists(outPath))
             {
                 if (MessageBox.Show(this, "输出文件已存在，队列执行时会覆盖：\n" + outPath + "\n\n继续加入队列？",
@@ -845,9 +1221,10 @@ namespace KTV_MV_maker
             }
 
             TaskQueueService.Add(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, _lyrics,
-                                 true, dlg.ModelFile, dlg.Bitrate, dlg.Denoise, dlg.UseVocalsAsInst);
-            txtLog.Text = "已加入一键制作队列（" + TaskQueueService.Tasks.Count + " 个任务，后台串行执行）。" +
-                          "点顶栏「一键制作队列」查看进度";
+                                 TaskKind.OneClick, dlg.ModelFile, dlg.Bitrate, dlg.Denoise, dlg.UseVocalsAsInst,
+                                 true, true);
+            txtLog.Text = "已加入一键制作队列（" + TaskQueueService.Tasks.Count + " 个任务），在队列里选并行数后点「开始执行」";
+            OpenQueueWindow(TaskKind.OneClick);
         }
 
 
@@ -872,36 +1249,64 @@ namespace KTV_MV_maker
 
         private void UpdateQueueBadge()
         {
-            int sub = 0, one = 0;
+            int sub = 0, one = 0, sep = 0;
             for (int i = 0; i < TaskQueueService.Tasks.Count; i++)
             {
-                if (TaskQueueService.Tasks[i].DualAudio) one++; else sub++;
+                MvTask t = TaskQueueService.Tasks[i];
+                if (t.Kind == TaskKind.OneClick) one++;
+                else if (t.Kind == TaskKind.Separation) sep++;
+                else sub++;
             }
             btnQueue.Content = "字幕队列 " + sub;
-            btnOneClick.Content = "一键制作队列" + (one > 0 ? " " + one : "");
+            btnOneClick.Content = "一键制作 " + one;
+            if (btnSepQueue != null) btnSepQueue.Content = "分离队列 " + sep;
         }
 
         /// <summary>打开任务队列窗口（非模态：主界面继续编辑下一首）</summary>
         private void BtnQueue_Click(object sender, RoutedEventArgs e)
         {
-            OpenQueueWindow(false);
+            OpenQueueWindow(TaskKind.Subtitle);
         }
 
-        /// <summary>打开队列窗口（oneClick=false 字幕队列 / true 一键制作队列；共用同一后台执行器）</summary>
-        private void OpenQueueWindow(bool oneClick)
+        /// <summary>打开「伴奏分离队列」窗口（分离伴奏 / 可选合成双音轨）</summary>
+        private void BtnSepQueue_Click(object sender, RoutedEventArgs e)
         {
-            TaskQueueWindow win = oneClick ? _oneClickQueueWin : _queueWin;
+            OpenQueueWindow(TaskKind.Separation);
+        }
+
+        /// <summary>
+        /// 打开队列窗口（字幕 / 一键制作 / 伴奏分离三类；共用同一后台执行器，同时只允许一个在跑）
+        /// </summary>
+        private void OpenQueueWindow(TaskKind kind)
+        {
+            TaskQueueWindow win = null;
+            if (kind == TaskKind.OneClick) win = _oneClickQueueWin;
+            else if (kind == TaskKind.Separation) win = _sepQueueWin;
+            else win = _queueWin;
+
             if (win != null)
             {
                 if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
                 win.Activate();
                 return;
             }
-            win = new TaskQueueWindow(txtFfmpeg.Text.Trim(), oneClick);
+            win = new TaskQueueWindow(txtFfmpeg.Text.Trim(), kind);
             win.Owner = this;
-            if (oneClick) { _oneClickQueueWin = win; win.Closed += delegate { _oneClickQueueWin = null; }; }
+            if (kind == TaskKind.OneClick) { _oneClickQueueWin = win; win.Closed += delegate { _oneClickQueueWin = null; }; }
+            else if (kind == TaskKind.Separation) { _sepQueueWin = win; win.Closed += delegate { _sepQueueWin = null; }; }
             else { _queueWin = win; win.Closed += delegate { _queueWin = null; }; }
             win.Show();
+        }
+
+        /// <summary>队列输出路径：输出目录（没填就用源文件目录）+ 源文件名 + 后缀</summary>
+        private static string BuildQueueOutPath(string videoPath, string suffix, string ext, string preferDir)
+        {
+            string dir = preferDir;
+            try { if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = Path.GetDirectoryName(videoPath); }
+            catch { }
+            string name = Path.GetFileNameWithoutExtension(videoPath) + suffix + ext;
+            if (string.IsNullOrEmpty(dir)) return name;
+            return Path.Combine(dir, name);
         }
 
         /// <summary>把当前视频 + 歌词 + 这套参数快照加进任务队列（不动主界面状态）</summary>
@@ -917,18 +1322,9 @@ namespace KTV_MV_maker
                 MessageBox.Show(this, "请先加载歌词文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            if (string.IsNullOrEmpty(txtOut.Text))
-            {
-                MessageBox.Show(this, "请设置输出文件路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
 
             ExportOptions options = BuildExportOptions();
             string wantExt = options.SoftSubtitleMkv ? ".mkv" : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
-            if (!txtOut.Text.EndsWith(wantExt, StringComparison.OrdinalIgnoreCase))
-            {
-                txtOut.Text = Path.ChangeExtension(txtOut.Text, wantExt);
-            }
             if (options.WatermarkEnabled && !File.Exists(options.WatermarkPath))
             {
                 MessageBox.Show(this, "水印图片不存在：" + options.WatermarkPath + "\n请重新选择，或取消勾选「图片水印」。",
@@ -937,7 +1333,12 @@ namespace KTV_MV_maker
             }
             options.ContainerExt = wantExt;
 
-            string outPath = txtOut.Text.Trim();
+            // 字幕队列固定命名：源文件名 + _双排字幕（输出目录沿用「输出文件」所在的目录）
+            string outDir = "";
+            try { if (!string.IsNullOrEmpty(txtOut.Text.Trim())) outDir = Path.GetDirectoryName(txtOut.Text.Trim()); }
+            catch { }
+            string outPath = BuildQueueOutPath(txtVideo.Text.Trim(), "_双排字幕", wantExt, outDir);
+            txtOut.Text = outPath;
             if (File.Exists(outPath))
             {
                 if (MessageBox.Show(this, "输出文件已存在，队列执行时会覆盖：\n" + outPath + "\n\n继续加入队列？",
@@ -946,8 +1347,8 @@ namespace KTV_MV_maker
             }
 
             TaskQueueService.Add(txtVideo.Text.Trim(), txtKrc.Text.Trim(), outPath, options, _lyrics);
-            txtLog.Text = "已加入字幕队列（" + TaskQueueService.Tasks.Count + " 个任务，后台串行执行）";
-            OpenQueueWindow(false);
+            txtLog.Text = "已加入字幕队列（" + TaskQueueService.Tasks.Count + " 个任务），在队列里选并行数后点「开始执行」";
+            OpenQueueWindow(TaskKind.Subtitle);
         }
 
         /// <summary>当前界面设置收集成导出参数（单首导出与批量共用，保证两边一致）</summary>
@@ -966,7 +1367,7 @@ namespace KTV_MV_maker
             options.FontSize = (int)sldFont.Value;
             options.TextColor = ToAssColor(_textColor);
             options.KaraokeColor = ToAssColor(_karaokeColor);
-            options.TitleColor = ToAssColor(_titleColor);
+            options.TitleColor = ToAssColor(ReadTitleColor());
             options.TimeOffsetMs = ReadOffsetMs();
             FontEntry fe = SelectedFontEntry();
             options.FontName = fe == null ? AssBuilder.DefaultFontName : fe.FamilyName;
@@ -992,6 +1393,10 @@ namespace KTV_MV_maker
             options.WatermarkPath = txtWatermark.Text.Trim();
             options.WatermarkPosition = (WatermarkPos)Math.Max(0, Math.Min(8, cmbWmPos.SelectedIndex));
             options.WatermarkWidthPercent = ParseIntRange(txtWmWidth.Text, 18, 5, 80);
+            options.WatermarkHeightPercent = ReadWmHeightPercent();
+            options.WatermarkFreePosition = chkWmFree.IsChecked == true;
+            options.WatermarkXPercent = ParseIntRange(txtWmX.Text, 100, 0, 100);
+            options.WatermarkYPercent = ParseIntRange(txtWmY.Text, 100, 0, 100);
             options.WatermarkOpacity = ParseIntRange(txtWmAlpha.Text, 60, 0, 100);
             return options;
         }
@@ -1088,6 +1493,268 @@ namespace KTV_MV_maker
                     UpdateColorButton(btnCountdownColor, _countdownColor, "倒计时");
                 }
             }
+        }
+
+        // ---------------- 字幕样式预设（只管双排歌词这套样式，与输出/水印无关） ----------------
+
+        /// <summary>程序填充预设下拉时置 true，避免触发「选中即套用」</summary>
+        private bool _presetSync;
+
+        /// <summary>重新扫描 presets 目录填下拉；selectName 非空则选中同名预设（只选中，不套用）</summary>
+        private void ReloadPresets(string selectName)
+        {
+            if (cmbPreset == null) return;
+            _presetSync = true;
+            try
+            {
+                cmbPreset.Items.Clear();
+                System.Collections.Generic.List<StylePreset> list = StylePreset.LoadAll();
+                int sel = -1;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    cmbPreset.Items.Add(list[i]);
+                    if (!string.IsNullOrEmpty(selectName) &&
+                        string.Equals(list[i].Name, selectName, StringComparison.CurrentCultureIgnoreCase))
+                        sel = i;
+                }
+                cmbPreset.SelectedIndex = sel;
+            }
+            finally { _presetSync = false; }
+            UpdatePresetButtons();
+        }
+
+        private void UpdatePresetButtons()
+        {
+            bool has = cmbPreset != null && cmbPreset.SelectedItem is StylePreset;
+            if (btnPresetSave != null) btnPresetSave.IsEnabled = has;
+            if (btnPresetDel != null) btnPresetDel.IsEnabled = has;
+        }
+
+        private StylePreset SelectedPreset()
+        {
+            return cmbPreset == null ? null : cmbPreset.SelectedItem as StylePreset;
+        }
+
+        /// <summary>在下拉里选一个预设 → 立刻套用到界面（并记住下次启动用它）</summary>
+        private void CmbPreset_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            UpdatePresetButtons();
+            if (_presetSync) return;
+            StylePreset p = SelectedPreset();
+            if (p == null) return;
+            ApplyPreset(p);
+            AppPrefs.Set("style.preset", p.Name);
+            txtStatus.Text = "已套用样式预设：" + p.Name + "（字号/颜色/字体/特效/片头/倒计时）";
+        }
+
+        /// <summary>把预设套到界面控件上（不碰歌词偏移、片头作者内容、水印、输出设置）</summary>
+        private void ApplyPreset(StylePreset p)
+        {
+            if (p == null) return;
+
+            if (sldFont != null)
+                sldFont.Value = Math.Max(sldFont.Minimum, Math.Min(sldFont.Maximum, p.FontSize));
+
+            _textColor = ColorFromRgb(p.TextColor);
+            _karaokeColor = ColorFromRgb(p.KaraokeColor);
+            _titleColor = ColorFromRgb(p.TitleColor);
+            _countdownColor = ColorFromRgb(p.CountdownColor);
+            UpdateColorButton(btnTextColor, _textColor, "未唱");
+            UpdateColorButton(btnKaraokeColor, _karaokeColor, "已唱");
+            UpdateColorButton(btnTitleColor, _titleColor, "歌名");
+            UpdateColorButton(btnCountdownColor, _countdownColor, "倒计时");
+
+            if (sldTitleFont != null)
+                sldTitleFont.Value = Math.Max(sldTitleFont.Minimum, Math.Min(sldTitleFont.Maximum, p.TitleFontSize));
+            if (sldIntroPos != null)
+                sldIntroPos.Value = Math.Max(sldIntroPos.Minimum, Math.Min(sldIntroPos.Maximum, p.IntroBottomPercent));
+            if (cmbEffect != null)
+                cmbEffect.SelectedIndex = Math.Max(0, Math.Min(2, p.Effect));
+            if (chkCountdown != null) chkCountdown.IsChecked = p.Countdown;
+            if (txtCountdownChar != null)
+                txtCountdownChar.Text = string.IsNullOrEmpty(p.CountdownChar) ? "★" : p.CountdownChar;
+            if (chkInfo != null) chkInfo.IsChecked = p.ShowInfo;   // 会触发 ChkInfo_CheckedChanged
+
+            bool fontOk = SelectFontByName(p.FontName);
+            bool titleOk = SelectTitleFontByName(p.TitleFontName);
+            if (!fontOk)
+                txtStatus.Text = "预设已套用，但字体「" + p.FontName + "」没找到（可能在别的机器上），正文字体保持原样";
+            else if (!titleOk)
+                txtStatus.Text = "预设已套用，但歌名字体「" + p.TitleFontName + "」没找到，歌名保持原样";
+
+            RefreshPreviewAfterStyleChange();
+        }
+
+        /// <summary>把当前界面上的样式收集成一个预设对象</summary>
+        private StylePreset CollectPreset(string name)
+        {
+            StylePreset p = new StylePreset();
+            p.Name = name;
+            p.FontName = CurrentFontName();
+            p.FontSize = sldFont == null ? 90 : (int)Math.Round(sldFont.Value);
+            p.TextColor = RgbOf(_textColor);
+            p.KaraokeColor = RgbOf(_karaokeColor);
+            p.TitleFontName = CurrentTitleFontName();
+            p.TitleFontSize = ReadTitleFontSize();
+            p.TitleColor = RgbOf(_titleColor);
+            p.IntroBottomPercent = (int)Math.Round(ReadIntroBottomRatio() * 100.0);
+            p.Effect = cmbEffect == null ? 0 : Math.Max(0, Math.Min(2, cmbEffect.SelectedIndex));
+            p.ShowInfo = chkInfo == null || chkInfo.IsChecked == true;
+            p.Countdown = chkCountdown != null && chkCountdown.IsChecked == true;
+            p.CountdownChar = ReadCountdownChar();
+            p.CountdownColor = RgbOf(_countdownColor);
+            return p;
+        }
+
+        /// <summary>保存当前样式到指定名字（同名覆盖由调用方确认）</summary>
+        private bool SavePresetNamed(string name)
+        {
+            try
+            {
+                StylePreset p = CollectPreset(name);
+                p.Save(StylePreset.PathOf(name));
+                ReloadPresets(name);
+                AppPrefs.Set("style.preset", name);
+                txtStatus.Text = "样式已保存为预设：" + name + "（" + StylePreset.PresetDir + "）";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存预设失败：" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
+            }
+        }
+
+        /// <summary>「保存」：覆盖写回选中的预设</summary>
+        private void BtnPresetSave_Click(object sender, RoutedEventArgs e)
+        {
+            StylePreset cur = SelectedPreset();
+            if (cur == null) { BtnPresetSaveAs_Click(sender, e); return; }
+            SavePresetNamed(cur.Name);
+        }
+
+        /// <summary>「另存为…」：输入名字存成新的一套</summary>
+        private void BtnPresetSaveAs_Click(object sender, RoutedEventArgs e)
+        {
+            StylePreset cur = SelectedPreset();
+            string def = cur != null ? cur.Name + " 副本" : "我的样式";
+            // 默认名字撞车就自动往后编号，省得手打
+            if (File.Exists(StylePreset.PathOf(def)))
+            {
+                for (int n = 2; n < 100; n++)
+                {
+                    string cand = def + " " + n;
+                    if (!File.Exists(StylePreset.PathOf(cand))) { def = cand; break; }
+                }
+            }
+            TextInputWindow dlg = new TextInputWindow(this, "另存为样式预设",
+                "给这套样式起个名字（保存到 presets 目录，一个名字一个文件，可以存多套）：", def);
+            if (dlg.ShowDialog() != true) return;
+            string name = dlg.Value;
+            if (name.Length == 0)
+            {
+                MessageBox.Show(this, "名字不能为空。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            string path = StylePreset.PathOf(name);
+            if (File.Exists(path))
+            {
+                if (MessageBox.Show(this, "已存在同名预设「" + name + "」，覆盖它？", "确认",
+                        MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    return;
+            }
+            SavePresetNamed(name);
+        }
+
+        /// <summary>「删除」：删掉选中的预设文件</summary>
+        private void BtnPresetDelete_Click(object sender, RoutedEventArgs e)
+        {
+            StylePreset cur = SelectedPreset();
+            if (cur == null) return;
+            if (MessageBox.Show(this, "删除样式预设「" + cur.Name + "」？只删这个配置文件，歌词和视频不受影响。",
+                    "确认删除", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+            try
+            {
+                File.Delete(StylePreset.PathOf(cur.Name));
+                ReloadPresets(null);
+                txtStatus.Text = "已删除样式预设：" + cur.Name;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "删除失败：" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        /// <summary>「目录」：打开 presets 目录（预设是纯文本，可以手改）</summary>
+        private void BtnPresetDir_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string dir = StylePreset.PresetDir;
+                Directory.CreateDirectory(dir);
+                OpenFolder(dir);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "打开目录失败：" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        /// <summary>按族名在正文字体下拉里选中（找不到返回 false，字体保持原样）</summary>
+        private bool SelectFontByName(string family)
+        {
+            if (string.IsNullOrEmpty(family)) return true;
+            if (cmbFont == null) return false;
+            for (int i = 0; i < cmbFont.Items.Count; i++)
+            {
+                FontEntry fe = cmbFont.Items[i] as FontEntry;
+                if (fe != null && string.Equals(fe.FamilyName, family, StringComparison.OrdinalIgnoreCase))
+                {
+                    cmbFont.SelectedIndex = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>按族名在歌名字体下拉里选中（空 = 跟随正文字体，选第一项）</summary>
+        private bool SelectTitleFontByName(string family)
+        {
+            if (cmbTitleFont == null) return false;
+            if (string.IsNullOrEmpty(family))
+            {
+                cmbTitleFont.SelectedIndex = 0;   // 「跟随正文字体」
+                return true;
+            }
+            for (int i = 0; i < cmbTitleFont.Items.Count; i++)
+            {
+                FontEntry fe = cmbTitleFont.Items[i] as FontEntry;
+                if (fe != null && string.Equals(fe.FamilyName, family, StringComparison.OrdinalIgnoreCase))
+                {
+                    cmbTitleFont.SelectedIndex = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>样式变了之后：刷新特效说明，并重建预览字幕（没有在预览时什么都不做）</summary>
+        private void RefreshPreviewAfterStyleChange()
+        {
+            UpdateEffectHint();
+            if (_lyrics != null && _lyrics.Lines.Count > 0 && _vlc.GetLength() > 0)
+                RefreshPreviewSubtitle(_vlc.GetTime(), !_vlc.IsPlaying());
+        }
+
+        private static System.Drawing.Color ColorFromRgb(int rgb)
+        {
+            return System.Drawing.Color.FromArgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        }
+
+        private static int RgbOf(System.Drawing.Color c)
+        {
+            return (c.R << 16) | (c.G << 8) | c.B;
         }
 
         // ---------------- 歌词样式自定义 ----------------
@@ -1280,6 +1947,20 @@ namespace KTV_MV_maker
             {
                 BtnOffsetReset_Click(sender, e);
                 e.Handled = true;
+            }
+            else if (e.Key == Key.Space && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                // 焦点在输入框里时空格照常打字，不抢
+                if (IsTypingFocused()) return;
+
+                // 长按空格会连续触发 KeyDown：300ms 内只认一次，避免暂停/继续来回跳
+                // （用 Stopwatch 计时：Environment.TickCount 开机超过 24.8 天会溢出成负数，判断会失效）
+                if (_spaceWatch.ElapsedMilliseconds - _lastSpaceToggleMs > 300)
+                {
+                    _lastSpaceToggleMs = _spaceWatch.ElapsedMilliseconds;
+                    TogglePause(true);      // 空格快捷：没加载视频就安静忽略，不弹窗
+                }
+                e.Handled = true;           // 拦住按钮/复选框的空格默认触发
             }
         }
 
@@ -1512,7 +2193,7 @@ namespace KTV_MV_maker
             }
         }
 
-        /// <summary>「另存为」默认文件名：原视频名 + _双排歌词（不带视频时退回「双排歌词」）</summary>
+        /// <summary>「另存为」默认文件名：原视频名 + _双排字幕（不带视频时退回「双排字幕」）</summary>
         private string DefaultSaveFileName()
         {
             string ext = chkSoftSub != null && chkSoftSub.IsChecked == true
@@ -1520,8 +2201,8 @@ namespace KTV_MV_maker
                 : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
             string vid = txtVideo == null ? "" : txtVideo.Text.Trim();
             if (vid.Length > 0 && File.Exists(vid))
-                return Path.GetFileNameWithoutExtension(vid) + "_双排歌词" + ext;
-            return "双排歌词" + ext;
+                return Path.GetFileNameWithoutExtension(vid) + "_双排字幕" + ext;
+            return "双排字幕" + ext;
         }
 
         private void BtnBrowseOut_Click(object sender, RoutedEventArgs e)
@@ -1529,7 +2210,7 @@ namespace KTV_MV_maker
             SaveFileDialog dlg = new SaveFileDialog();
             dlg.Title = "选择 MV 输出文件";
             dlg.Filter = "MP4 视频|*.mp4|MKV 视频|*.mkv";
-            // 默认名用「原视频名_双排歌词」，不再用「我的MV」
+            // 默认名用「原视频名_双排字幕」，不再用「我的MV」
             string vid = txtVideo == null ? "" : txtVideo.Text.Trim();
             if (vid.Length > 0 && File.Exists(vid)) dlg.InitialDirectory = Path.GetDirectoryName(vid);
             dlg.FileName = DefaultSaveFileName();
@@ -1596,7 +2277,7 @@ namespace KTV_MV_maker
             string ext = chkSoftSub != null && chkSoftSub.IsChecked == true
                 ? ".mkv"
                 : ((cmbFormat.SelectedIndex % 2 == 1) ? ".mkv" : ".mp4");
-            txtOut.Text = Path.Combine(dir, name + "_双排歌词" + ext);
+            txtOut.Text = Path.Combine(dir, name + "_双排字幕" + ext);
         }
 
         // ---------------- 歌词加载 ----------------
@@ -1905,7 +2586,7 @@ namespace KTV_MV_maker
                 (int)sldFont.Value, ToAssColor(_textColor), ToAssColor(_karaokeColor),
                 ReadOffsetMs(), CurrentFontName(), ReadEffect(),
                 chkCountdown.IsChecked == true, ReadCountdownChar(), ToAssColor(_countdownColor),
-                ToAssColor(_titleColor), chkInfo.IsChecked == true, CurrentTitleFontName(), ReadTitleFontSize(),
+                ToAssColor(ReadTitleColor()), chkInfo.IsChecked == true, CurrentTitleFontName(), ReadTitleFontSize(),
                 ReadAuthorText(), ReadIntroBottomRatio());
         }
 
@@ -1954,8 +2635,15 @@ namespace KTV_MV_maker
         /// <summary>暂停/播放：同一个按钮在"暂停"和"继续播放"之间切换（没加载视频时提示先加载）</summary>
         private void BtnPause_Click(object sender, RoutedEventArgs e)
         {
+            TogglePause(false);
+        }
+
+        /// <summary>暂停/播放切换（快捷键空格也走这里；silent=true 时没加载视频就不弹窗）</summary>
+        private void TogglePause(bool silent)
+        {
             if (_vlc == null || _vlc.GetLength() <= 0)
             {
+                if (silent) return;
                 MessageBox.Show(this, "还没有加载视频，请先点「加载/重载」。", "提示",
                     MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
@@ -1963,13 +2651,25 @@ namespace KTV_MV_maker
             if (_vlc.IsPlaying())
             {
                 _vlc.SetPaused(true);
-                txtStatus.Text = "已暂停（点「暂停/播放」继续）。";
+                txtStatus.Text = "已暂停（点「暂停/播放」或按空格继续）。";
             }
             else
             {
                 _vlc.SetPaused(false);
                 txtStatus.Text = "继续播放。";
             }
+        }
+
+        /// <summary>焦点是否在能输入文字的控件里（那里空格是正常字符，不能抢）</summary>
+        private static bool IsTypingFocused()
+        {
+            IInputElement f = Keyboard.FocusedElement;
+            if (f == null) return false;
+            if (f is TextBoxBase) return true;
+            if (f is PasswordBox) return true;
+            ComboBox cb = f as ComboBox;
+            if (cb != null) return cb.IsEditable;   // 只有可手工输入的下拉框才需要留空格
+            return false;
         }
 
         private void BtnStop_Click(object sender, RoutedEventArgs e)
